@@ -1,0 +1,10 @@
+agent-framework
+agent-framework-gemini
+fastapi
+uvicorn
+pydantic
+python-dotenv
+beautifulsoup4
+pytest
+requests
+streamlit

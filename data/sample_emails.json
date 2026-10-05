@@ -1,0 +1,31 @@
+
+[
+  {
+    "id": "email_001",
+    "sender": "manager@example.com",
+    "subject": "Project Report Submission",
+    "received_at": "2026-10-01T09:30:00",
+    "body": "Hi Soham, please complete the project report and share it with me by tomorrow at 5 PM. Make sure to include the latest progress and pending tasks."
+  },
+  {
+    "id": "email_002",
+    "sender": "teamlead@example.com",
+    "subject": "Team Meeting",
+    "received_at": "2026-10-01T10:15:00",
+    "body": "Hello team, we have a project review meeting scheduled for Friday, October 2, at 11 AM. Please prepare your updates before joining."
+  },
+  {
+    "id": "email_003",
+    "sender": "hr@example.com",
+    "subject": "Internship Policy Update",
+    "received_at": "2026-10-01T11:00:00",
+    "body": "This is to inform you that the updated internship attendance policy is now available. Please read the document for your reference. No immediate action is required."
+  },
+  {
+    "id": "email_004",
+    "sender": "newsletter@example.com",
+    "subject": "October Tech Newsletter",
+    "received_at": "2026-10-01T12:30:00",
+    "body": "Here are the latest technology articles, product announcements, and community updates for October."
+  }
+]
