@@ -184,4 +184,4 @@ This version uses mock/sample email data instead of live Gmail integration. The 
 - smarter categorization and summarization
 - user preferences and filtering
 - email action automation
-# AI-based-Email-Personal-Assistant.
+
