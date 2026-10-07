@@ -1,4 +1,4 @@
-'''Defines Pydantic models for email analysis, action items, and daily reports.'''
+'''Defines Pydantic models for email analysis, action items, priority emails and daily reports.'''
 from typing import Literal
 from pydantic import BaseModel, Field
 

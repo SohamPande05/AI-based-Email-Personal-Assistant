@@ -1,6 +1,4 @@
-"""Provides a Streamlit dashboard to display email summaries, priorities,
-deadlines, and action items.
-"""
+"""Provides a Streamlit dashboard to display email summaries, priorities, deadlines, and action items."""
 
 import requests
 import streamlit as st
