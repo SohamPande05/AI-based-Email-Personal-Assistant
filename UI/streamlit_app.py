@@ -1,5 +1,7 @@
 """Provides a Streamlit dashboard to display email summaries, priorities, deadlines, and action items."""
 
+from html import escape
+
 import requests
 import streamlit as st
 
@@ -11,10 +13,57 @@ API_URL = "http://127.0.0.1:8000/daily-report"
 REQUEST_TIMEOUT = 10000
 
 
+def render_metric(label: str, value: object, target: str) -> None:
+    st.markdown(
+        f"""
+        <b>
+        <a class="dashboard-metric" href="#{target}"
+           aria-label="{label}: {escape(str(value))}. Jump to section.">
+            <span class="dashboard-metric-label">{label}</span>  
+        </a>
+        </b>
+        <span class="dashboard-metric-value">{escape(str(value))}</span>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 st.set_page_config(
     page_title="Email Personal Assistant",
     page_icon="📩",
     layout="wide",
+)
+
+st.markdown(
+    """
+    <style>
+    .dashboard-metric {
+        display: flex;
+        flex-direction: column;
+        gap: 0.25rem;
+        color: inherit;
+        text-decoration: none;
+        border-radius: 0.4rem;
+    }
+    .dashboard-metric:hover .dashboard-metric-label,
+    .dashboard-metric:focus-visible .dashboard-metric-label {
+        text-decoration: underline;
+    }
+    .dashboard-metric:focus-visible {
+        outline: 2px solid currentColor;
+        outline-offset: 4px;
+    }
+    .dashboard-metric-label {
+        font-size: 1rem;
+        font-weight: 400;
+    }
+    .dashboard-metric-value {
+        font-size: 2rem;
+        line-height: 1.2;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 st.title("Email Personal Assistant")
@@ -57,14 +106,19 @@ try:
     # Summary metrics
     col1, col2, col3, col4 = st.columns(4)
 
-    col1.metric("Total Emails", total)
-    col2.metric("Important", len(important))
-    col3.metric("Action Items", len(actions))
-    col4.metric("Upcoming Events", len(events))
+    with col1:
+        render_metric("Total Emails", total, "priority-emails")
+    with col2:
+        render_metric("Important", len(important), "important-updates")
+    with col3:
+        render_metric("Action Items", len(actions), "action-items")
+    with col4:
+        render_metric("Upcoming Events", len(events), "upcoming-events")
 
     st.divider()
 
     # Important updates
+    st.markdown('<div id="important-updates"></div>', unsafe_allow_html=True)
     st.subheader("Important Updates")
 
     if important:
@@ -84,6 +138,7 @@ try:
         st.success("No important updates found.")
 
     # Action items
+    st.markdown('<div id="action-items"></div>', unsafe_allow_html=True)
     st.subheader("Action Items")
 
     if actions:
@@ -120,6 +175,7 @@ try:
             st.write("No deadlines found.")
 
     with col2:
+        st.markdown('<div id="upcoming-events"></div>', unsafe_allow_html=True)
         st.subheader("Upcoming Events")
 
         if events:
@@ -131,6 +187,7 @@ try:
             st.write("No upcoming events found.")
 
     # Priority emails
+    st.markdown('<div id="priority-emails"></div>', unsafe_allow_html=True)
     st.subheader("Priority Emails")
 
     if priority_emails:
