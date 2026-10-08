@@ -1,44 +1,53 @@
 # AI Email Personal Assistant
 
-A Python-based personal email assistant that reads sample email data, analyzes each message with an AI agent, and produces a daily summary containing important updates, action items, deadlines, events, and priority emails.
+A Python proof-of-concept project that reads sample email data, analyzes each message with an AI agent, and produces a structured daily digest for the user.
+
+The application is designed to help users quickly identify what matters most in their inbox by surfacing:
+
+- priority emails
+- important updates
+- action items
+- deadlines
+- upcoming events
+- overall daily summaries
 
 ## Overview
 
-This project is a proof of concept for an intelligent email assistant. It uses:
+This project demonstrates an end-to-end AI-powered email triage workflow using:
 
-- sample emails stored in JSON
-- Pydantic models for validation
-- an AI agent powered by Gemini
-- FastAPI for the report API
-- Streamlit for a simple dashboard UI
+- sample email data in JSON format
+- Pydantic for validation
+- the Gemini-powered Agent Framework for reasoning
+- FastAPI for the backend API
+- Streamlit for a lightweight dashboard UI
 
-The system turns raw email content into a structured daily report that highlights what matters most to the user.
+The pipeline converts raw email content into a clean, actionable daily report.
 
 ## Features
 
-- Load emails from a JSON file
-- Validate each email against a strict schema
-- Analyze each message with Gemini through the Agent Framework
-- Extract:
-  - high-level summaries
-  - importance flags
-  - priority levels
+- Load emails from a JSON dataset
+- Validate each email using Pydantic schemas
+- Analyze each message with Gemini via the Agent Framework
+- Extract structured insights such as:
+  - summary
+  - importance level
+  - priority classification
   - action items
   - deadlines
-  - events or meeting reminders
-- Aggregate all analyses into one daily report
-- Expose the report via a FastAPI endpoint
-- View the report in a Streamlit dashboard
+  - meeting/event reminders
+- Combine all results into a daily email report
+- Expose the report via a REST API
+- View the output in a Streamlit dashboard
 
 ## Tech Stack
 
 - Python
-- Pydantic
 - FastAPI
 - Uvicorn
 - Streamlit
+- Pydantic
+- Gemini / Google AI integration
 - Agent Framework
-- Gemini
 - Python-dotenv
 - Pytest
 
@@ -58,6 +67,7 @@ Email Personal Assistant POC/
 │   │   ├── __init__.py
 │   │   ├── ai_agent.py
 │   │   ├── email_processor.py
+│   │   ├── gmail_client.py
 │   │   └── report_generator.py
 │   └── workflows/
 │       └── __init__.py
@@ -69,30 +79,35 @@ Email Personal Assistant POC/
 │   ├── test_api.py
 │   ├── test_models.py
 │   └── test_report.py
-├── .env
 ├── .gitignore
 ├── Readme.md
 ├── requirements.txt
-└── run.py
+├── run.py
+└── .venv/
 ```
 
 ## Workflow
 
 ```text
-Sample JSON emails
+Sample email JSON
         ↓
 Email validation (Pydantic)
         ↓
-AI email analysis (Gemini + Agent Framework)
+AI analysis with Ollama + Agent Framework
         ↓
-Structured analysis object
+Structured analysis objects
         ↓
 Daily report aggregation
         ↓
 FastAPI API + Streamlit dashboard
 ```
 
-## Setup
+## Getting Started
+
+### Prerequisites
+
+- Python 3.10+ recommended
+- A valid Gemini API key
 
 ### 1. Create and activate a virtual environment
 
@@ -107,16 +122,17 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 3. Create a `.env` file
+### 3. Configure environment variables
 
-```env
-GEMINI_API_KEY=your_api_key_here
-GEMINI_MODEL=gemini-3.6-flash
+Copy the sample environment file and add your API key:
+
+```powershell
+Copy-Item .env.example .env
 ```
 
-> The project reads environment variables from `.env` using `python-dotenv`.
+> The project reads environment variables using `python-dotenv`.
 
-## Run the app
+## Run the Application
 
 ### Option 1: Run the full local stack
 
@@ -125,10 +141,11 @@ python run.py
 ```
 
 This starts:
+
 - the FastAPI backend
 - the Streamlit frontend
 
-### Option 2: Run the backend only
+### Option 2: Run the API only
 
 ```powershell
 python -m uvicorn app.main:app --reload
@@ -146,42 +163,63 @@ http://127.0.0.1:8000/docs
 python -m app.run_pipeline
 ```
 
-This processes the sample emails and prints a daily report in the terminal.
+This processes the sample emails and prints a daily summary in the terminal.
 
-### Option 4: Run the Streamlit dashboard only
+### Option 4: Run the Streamlit UI only
 
 ```powershell
 python -m streamlit run UI/streamlit_app.py
 ```
 
-## API Endpoint
+## API
 
-The FastAPI app exposes the following endpoint:
+The FastAPI service exposes the following endpoint:
 
 ```text
 GET /daily-report
 ```
 
-This returns the generated report in JSON format.
+This endpoint loads the sample emails, analyzes them with the AI agent, and returns the generated daily report in JSON format.
+
+A health/root route is also available:
+
+```text
+GET /
+```
 
 ## Testing
 
-Run the test suite:
+Run the test suite with:
 
 ```powershell
 python -m pytest tests/ -v
 ```
 
+## Sample Data
+
+The project includes a sample dataset at:
+
+```text
+data/sample_emails.json
+```
+
+This dataset is used to simulate realistic corporate or personal email content for demonstration and development.
+
 ## Current Scope
 
-This version uses mock/sample email data instead of live Gmail integration. The app demonstrates the full flow from email loading to AI analysis and report generation.
+This version uses sample JSON email data rather than live Gmail connection and focuses on validating the AI-powered email triage workflow end to end.
 
 ## Future Enhancements
 
 - Gmail API integration
-- Google OAuth 2.0 login
-- real inbox syncing
-- smarter categorization and summarization
-- user preferences and filtering
-- email action automation
+- OAuth-based user authentication
+- actual inbox syncing
+- more advanced email categorization
+- smarter prioritization and filtering
+- user preferences and personalization
+- workflow automation for email follow-ups
+
+## Notes
+
+This is a proof-of-concept project intended to demonstrate how AI can be used for processing emails and turning dense inbox activity into a simple, high-signal daily summary.
 
