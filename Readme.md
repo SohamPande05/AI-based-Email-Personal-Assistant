@@ -1,45 +1,48 @@
 # AI Email Personal Assistant
 
-A Python-based personal email assistant that reads sample email data, analyzes each message with an AI agent, and produces a daily summary containing important updates, action items, deadlines, events, and priority emails.
+A Python-based proof-of-concept personal email assistant that processes emails, analyzes them with an AI agent, and converts the results into a structured daily digest covering priorities, action items, deadlines, and upcoming events.
 
 ## Overview
 
-This project is a proof of concept for an intelligent email assistant. It uses:
+This project demonstrates an end-to-end email triage workflow:
 
-- sample emails stored in JSON
-- Pydantic models for validation
-- an AI agent powered by Gemini
-- FastAPI for the report API
-- Streamlit for a simple dashboard UI
+- load emails from sample JSON data or a live Gmail inbox
+- validate the message structure with Pydantic models
+- analyze each email with an AI agent
+- extract important updates, decisions, deadlines, and follow-ups
+- aggregate all insights into a single daily report
+- expose the results through a FastAPI backend and a Streamlit dashboard
 
-The system turns raw email content into a structured daily report that highlights what matters most to the user.
+The goal is to help a user quickly understand what matters most in their inbox without reading every message manually.
 
-## Features
+## Key Features
 
-- Load emails from a JSON file
-- Validate each email against a strict schema
-- Analyze each message with Gemini through the Agent Framework
-- Extract:
-  - high-level summaries
+- Email payload validation using Pydantic models
+- AI-driven classification and summarization of each message
+- Extraction of:
+  - brief summaries
   - importance flags
-  - priority levels
+  - priority levels (low, medium, high)
   - action items
   - deadlines
-  - events or meeting reminders
-- Aggregate all analyses into one daily report
-- Expose the report via a FastAPI endpoint
-- View the report in a Streamlit dashboard
+  - events and scheduled reminders
+- Daily report aggregation across multiple emails
+- FastAPI endpoints for JSON and streaming responses
+- Streamlit dashboard for viewing the generated report
+- Gmail API client support for fetching live messages
 
 ## Tech Stack
 
 - Python
-- Pydantic
 - FastAPI
 - Uvicorn
 - Streamlit
+- Pydantic
+- Google Gmail API
 - Agent Framework
-- Gemini
+- Ollama / local LLM support
 - Python-dotenv
+- BeautifulSoup
 - Pytest
 
 ## Project Structure
@@ -54,13 +57,12 @@ Email Personal Assistant POC/
 │   │   ├── __init__.py
 │   │   ├── analysis.py
 │   │   └── email.py
-│   ├── services/
-│   │   ├── __init__.py
-│   │   ├── ai_agent.py
-│   │   ├── email_processor.py
-│   │   └── report_generator.py
-│   └── workflows/
-│       └── __init__.py
+│   └── services/
+│       ├── __init__.py
+│       ├── ai_agent.py
+│       ├── email_processor.py
+│       ├── gmail_client.py
+│       └── report_generator.py
 ├── UI/
 │   └── streamlit_app.py
 ├── data/
@@ -69,27 +71,43 @@ Email Personal Assistant POC/
 │   ├── test_api.py
 │   ├── test_models.py
 │   └── test_report.py
-├── .env
 ├── .gitignore
-├── Readme.md
+├── README.md
+├── credentials.json        # optional Gmail OAuth credentials
+├── token.json              # generated after Gmail auth
 ├── requirements.txt
-└── run.py
+├── run.py
+└── .venv                   # local virtual environment
 ```
 
 ## Workflow
 
 ```text
-Sample JSON emails
+Sample JSON emails / Gmail inbox
         ↓
 Email validation (Pydantic)
         ↓
-AI email analysis (Gemini + Agent Framework)
+AI analysis with Agent Framework + Ollama
         ↓
-Structured analysis object
+Structured email analysis
         ↓
 Daily report aggregation
         ↓
 FastAPI API + Streamlit dashboard
+```
+
+## Prerequisites
+
+Before running the project:
+
+- Python 3.10 or newer
+- Ollama installed and running locally
+- Optional: Google Cloud Gmail OAuth credentials for live inbox access
+
+If you want to run the local LLM model used by the app, pull a model such as:
+
+```powershell
+ollama pull llama3.1:8b
 ```
 
 ## Setup
@@ -107,24 +125,26 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 3. Create a `.env` file
+### 3. Configure Gmail credentials (optional)
 
-```env
-GEMINI_API_KEY=your_api_key_here
-GEMINI_MODEL=gemini-3.6-flash
+If you want to fetch real messages from Gmail, place your OAuth client credentials in:
+
+```text
+credentials.json
 ```
 
-> The project reads environment variables from `.env` using `python-dotenv`.
+The first run will prompt for Google sign-in and generate a local `token.json` file.
 
-## Run the app
+## Run the Application
 
-### Option 1: Run the full local stack
+### Option 1: Start the full local stack
 
 ```powershell
 python run.py
 ```
 
 This starts:
+
 - the FastAPI backend
 - the Streamlit frontend
 
@@ -134,54 +154,46 @@ This starts:
 python -m uvicorn app.main:app --reload
 ```
 
-Then open:
+Open the API docs at:
 
 ```text
 http://127.0.0.1:8000/docs
 ```
 
-### Option 3: Run the report pipeline directly
-
-```powershell
-python -m app.run_pipeline
-```
-
-This processes the sample emails and prints a daily report in the terminal.
-
-### Option 4: Run the Streamlit dashboard only
+### Option 3: Run the Streamlit dashboard only
 
 ```powershell
 python -m streamlit run UI/streamlit_app.py
 ```
 
-## API Endpoint
-
-The FastAPI app exposes the following endpoint:
-
-```text
-GET /daily-report
-```
-
-This returns the generated report in JSON format.
-
-## Testing
-
-Run the test suite:
+### Option 4: Run the report pipeline directly
 
 ```powershell
-python -m pytest tests/ -v
+python -m app.run_pipeline
 ```
 
-## Current Scope
+This loads the configured emails and prints a daily summary in the terminal.
 
-This version uses mock/sample email data instead of live Gmail integration. The app demonstrates the full flow from email loading to AI analysis and report generation.
+## API Endpoints
 
-## Future Enhancements
+The FastAPI service exposes the following routes:
 
-- Gmail API integration
-- Google OAuth 2.0 login
-- real inbox syncing
-- smarter categorization and summarization
-- user preferences and filtering
-- email action automation
+```text
+GET /
+GET /daily-report
+GET /daily-report/stream
+```
+
+
+
+## Data Sources
+
+This project currently supports two email sources:
+
+1. Sample local data in `data/sample_emails.json`
+
+2. Real Gmail messages via the Gmail API client in `app/services/gmail_client.py`
+
+The default email processor loads sample data unless the app is configured to use live Gmail fetching.
+
 
