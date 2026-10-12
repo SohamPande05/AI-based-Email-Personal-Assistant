@@ -126,47 +126,6 @@ def create_email_agent() -> Agent[OllamaChatOptions[None]]:
                     "events": []
                 }
 
-
-                Example 4:
-
-                Email:
-                "Reminder: The internship orientation starts tomorrow at 10 AM.
-                Please bring your college ID.
-
-                Thanks"
-
-                Expected analysis:
-                {
-                    "summary": "The internship orientation is scheduled for tomorrow at 10 AM and attendees should bring their college ID.",
-                    "important": true,
-                    "priority": "HIGH",
-                    "action_items": [
-                        "Bring college ID",
-                        "Attend the internship orientation tomorrow at 10 AM"
-                    ],
-                    "deadlines": [],
-                    "events": [
-                        "Internship orientation tomorrow at 10 AM"
-                    ]
-                }
-
-
-                Example 5:
-
-                Email:
-                "Congratulations! You have been selected for the next round of the
-                interview process. We will send the interview schedule separately."
-
-                Expected analysis:
-                {
-                    "summary": "The candidate has been selected for the next round of the interview process.",
-                    "important": true,
-                    "priority": "MEDIUM",
-                    "action_items": [],
-                    "deadlines": [],
-                    "events": []
-                }
-
                 Now analyze the provided email according to these rules and examples.
 
                                 ''',
