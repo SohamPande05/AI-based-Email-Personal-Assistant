@@ -1,31 +1,82 @@
-
 [
   {
     "id": "email_001",
-    "sender": "manager@example.com",
-    "subject": "Project Report Submission",
-    "received_at": "2026-10-01T09:30:00",
-    "body": "Hi Soham, please complete the project report and share it with me by tomorrow at 5 PM. Make sure to include the latest progress and pending tasks."
+    "sender": "Ananya Rao <ananya.rao@technossus.example>",
+    "subject": "Action needed today: revised project report",
+    "received_at": "2026-10-15T08:42:00",
+    "priority": "high",
+    "body": "Hi Soham,\n\nPlease send me the revised project report with the latest QA metrics and open-items list by 1:00 PM today. I need to share the final version with the client before our 3:00 PM check-in.\n\nPlease reply once it has been uploaded to the project folder.\n\nThanks,\nAnanya\nProject Manager"
   },
   {
     "id": "email_002",
-    "sender": "teamlead@example.com",
-    "subject": "Team Meeting",
-    "received_at": "2026-10-01T10:15:00",
-    "body": "Hello team, we have a project review meeting scheduled for Friday, October 2, at 11 AM. Please prepare your updates before joining."
+    "sender": "Expense Operations <expenses@technossus.example>",
+    "subject": "Final reminder: receipt needed for expense report ER-2841",
+    "received_at": "2026-10-15T09:17:00",
+    "priority": "high",
+    "body": "Hello Soham,\n\nWe are reviewing expense report ER-2841 for the October 5-7 client visit. The hotel charge of INR 8,450 is missing an itemized folio, so reimbursement cannot be finalized.\n\nPlease upload the folio by 5:00 PM today. If the hotel cannot provide one, reply before the deadline so we can advise on alternate documentation.\n\nRegards,\nExpense Operations"
   },
   {
     "id": "email_003",
-    "sender": "hr@example.com",
-    "subject": "Internship Policy Update",
-    "received_at": "2026-10-01T11:00:00",
-    "body": "This is to inform you that the updated internship attendance policy is now available. Please read the document for your reference. No immediate action is required."
+    "sender": "Care Team <reminders@greenparkdental.example>",
+    "subject": "Appointment confirmation needed: Friday, October 16",
+    "received_at": "2026-10-15T10:05:00",
+    "priority": "high",
+    "body": "Hi Soham,\n\nYour appointment with Dr. Mehta is scheduled for Friday, October 16 at 3:30 PM at Green Park Dental, 14 Main Road. Please confirm by 6:00 PM today so we can hold the appointment.\n\nIf you need to change the appointment, call us at 011-5550-1840.\n\nGreen Park Dental Care Team"
   },
   {
     "id": "email_004",
-    "sender": "newsletter@example.com",
-    "subject": "October Tech Newsletter",
-    "received_at": "2026-10-01T12:30:00",
-    "body": "Here are the latest technology articles, product announcements, and community updates for October."
+    "sender": "Learning & Development <learning@technossus.example>",
+    "subject": "Registration closing soon: Technical Writing Workshop",
+    "received_at": "2026-10-15T09:42:00",
+    "priority": "medium",
+    "body": "Hi Soham,\n\nRegistration is open for our Technical Writing Workshop on Tuesday, October 20, from 2:00 to 3:30 PM in Conference Room Cedar. The session will cover concise status updates, documenting decisions, and writing useful handover notes.\n\nPlease register through the Learning Hub by Saturday, October 17 if you would like to attend. Seats are limited to 20 participants.\n\nBest,\nLearning & Development"
+  },
+  {
+    "id": "email_005",
+    "sender": "Priya Nair <priya.nair@technossus.example>",
+    "subject": "Review requested: next sprint proposal",
+    "received_at": "2026-10-15T09:50:00",
+    "priority": "medium",
+    "body": "Hi Soham,\n\nCould you review the attached next-sprint proposal and share any comments by Monday, October 19? In particular, please check whether the API migration tasks have enough testing time.\n\nWe will discuss feedback at the planning meeting next Tuesday.\n\nThanks,\nPriya"
+  },
+  {
+    "id": "email_006",
+    "sender": "Building Services <facilities@technossus.example>",
+    "subject": "Office maintenance window: Saturday, October 17",
+    "received_at": "2026-10-15T10:00:00",
+    "priority": "medium",
+    "body": "Hello everyone,\n\nThe third-floor meeting rooms will be unavailable on Saturday, October 17 from 9:00 AM to noon while the projector systems are serviced. Please book another room if you need to work from the office during that period.\n\nThank you,\nBuilding Services"
+  },
+  {
+    "id": "email_007",
+    "sender": "Product Updates <updates@cloudnotes.example>",
+    "subject": "October product notes: faster search and saved views",
+    "received_at": "2026-10-15T10:05:00",
+    "priority": "low",
+    "body": "Hello,\n\nThis month's CloudNotes update includes faster search across shared workspaces, saved filters for frequently used views, and several accessibility improvements. The changes are available now to all customers; no setup is required.\n\nRead the release notes in the Help Center whenever you have a moment.\n\nCloudNotes Product Team"
+  },
+  {
+    "id": "email_008",
+    "sender": "City Library <newsletter@citylibrary.example>",
+    "subject": "This week's library events and new arrivals",
+    "received_at": "2026-10-15T10:10:00",
+    "priority": "low",
+    "body": "Hello Soham,\n\nThe library newsletter is here with this week's new book arrivals, reading group selections, and upcoming community events. Browse the catalogue online whenever it is convenient.\n\nYou can update your newsletter preferences from your library account.\n\nCity Library"
+  },
+  {
+    "id": "email_009",
+    "sender": "GreenLeaf Market <offers@greenleafmarket.example>",
+    "subject": "Weekend specials on pantry essentials",
+    "received_at": "2026-10-15T10:15:00",
+    "priority": "low",
+    "body": "Hi Soham,\n\nOur weekend offers include discounts on tea, coffee, rice, and other pantry essentials through Sunday. View the full selection in the GreenLeaf app if you are interested.\n\nNo action is needed to receive regular store updates.\n\nGreenLeaf Market"
+  },
+  {
+    "id": "email_010",
+    "sender": "CloudNotes <receipts@cloudnotes.example>",
+    "subject": "Your CloudNotes monthly receipt",
+    "received_at": "2026-10-15T10:20:00",
+    "priority": "low",
+    "body": "Hello Soham,\n\nYour monthly CloudNotes subscription payment of INR 299 was processed successfully. This email is your receipt for the October billing period.\n\nYou can view past receipts in your account's Billing section.\n\nCloudNotes Billing"
   }
 ]

@@ -42,7 +42,7 @@ def test_analysis_model():
 def test_load_emails():
     emails = load_emails()
 
-    assert len(emails) == 4
+    assert len(emails) == 10
     assert emails[0].id == "email_001"
-    assert emails[0].subject == "Project Report Submission"
+    assert emails[0].subject == "Action needed today: revised project report"
     assert emails[0].received_at.year == 2026

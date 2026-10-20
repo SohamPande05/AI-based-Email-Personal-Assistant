@@ -8,3 +8,5 @@ beautifulsoup4
 pytest
 requests
 streamlit
+google-api-python-client
+google-auth-oauthlib

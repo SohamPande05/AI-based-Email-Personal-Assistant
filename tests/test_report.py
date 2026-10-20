@@ -1,4 +1,6 @@
 '''Tests generation of daily reports from email analyses.'''
+import logging
+
 from app.models.analysis import (
     DailyReport,
     EmailAnalysis,
@@ -43,3 +45,24 @@ def test_generate_daily_report():
     )
 
     assert report.priority_emails[0].priority == "high"
+
+
+def test_generate_daily_report_handles_empty_input():
+    report = generate_daily_report([])
+
+    assert report.total_emails == 0
+    assert report.important_updates == []
+    assert report.action_items == []
+    assert report.deadlines == []
+    assert report.events == []
+    assert report.priority_emails == []
+
+
+def test_generate_daily_report_logs_success(caplog):
+    with caplog.at_level(logging.INFO, logger="app.services.report_generator"):
+        generate_daily_report([])
+
+    assert any(
+        "report_generation_completed total_emails=0 duration_seconds=" in record.message
+        for record in caplog.records
+    )

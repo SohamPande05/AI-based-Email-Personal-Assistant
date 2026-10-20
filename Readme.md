@@ -188,13 +188,42 @@ GET /daily-report/stream
 
 
 
+## Reliability and failure handling
+
+The application fetches emails from Gmail. Gmail access requires the OAuth
+client file `credentials.json`; the first authorization creates `token.json`.
+Keep both files out of source control and reauthorize if the saved credentials
+can no longer be refreshed.
+
+- Email analyses are validated against the `EmailAnalysis` Pydantic model and
+  checked to ensure the returned email ID matches the input.
+- Ollama/MAF framework failures are retried at most twice after the initial
+  request, with exponential backoff. Invalid or missing structured output is
+  rejected without retrying.
+- Gmail read requests retry transient network errors, HTTP 429 rate limits, and
+  HTTP 5xx responses at most twice after the initial request. Authentication
+  failures and malformed messages fail immediately with a `GmailClientError`.
+- The regular report endpoint fails if any email analysis fails. The streaming
+  endpoint reports each failure and returns a partial report for successful
+  analyses; each email is processed at most once per request.
+- Application logs record each analysis failure, successful analysis latency
+  and attempt count, Gmail retries, and successful report generation latency.
+- Logs are written to `logs/email_assistant.log` and also shown in the terminal.
+  The log file is append-only; the `logs/` directory is excluded from Git.
+  Logs may include email subjects, report content, and error details, so protect
+  the file as private data.
+
+Run the test suite with:
+
+```powershell
+python -m pytest
+```
+
 ## Data Sources
 
-This project currently supports two email sources:
+The application currently uses Gmail as its email source:
 
-1. Sample local data in `data/sample_emails.json`
+1. Gmail messages via the Gmail API client in `app/services/gmail_client.py`
 
-2. Real Gmail messages via the Gmail API client in `app/services/gmail_client.py`
-
-The default email processor loads sample data unless the app is configured to use live Gmail fetching.
-
+`data/sample_emails.json` remains available as sample data but is no longer read
+by the application pipeline.

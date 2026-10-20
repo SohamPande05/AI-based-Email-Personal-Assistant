@@ -14,9 +14,7 @@ class ActionItem(BaseModel):
     )
 
 
-class EmailAnalysis(BaseModel):
-    email_id: str
-
+class EmailAnalysisFields(BaseModel):
     summary: str = Field(
         description="Short summary of the email"
     )
@@ -50,6 +48,10 @@ class EmailAnalysis(BaseModel):
     events: list[str] = Field(
         default_factory=list
     )
+
+
+class EmailAnalysis(EmailAnalysisFields):
+    email_id: str
 
 
 class ImportantUpdate(BaseModel):

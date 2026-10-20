@@ -4,9 +4,12 @@ from html import escape
 import json
 from collections.abc import Iterable
 from datetime import datetime
-
 import requests
 import streamlit as st
+from app.logging_config import configure_logging
+from app.services.sse_protocol import validate_sse_event
+
+configure_logging()
 
 
 # =========================================================
@@ -70,6 +73,29 @@ else:
         "low_text": "#23683D",
     }
 
+light_checkbox_style = ""
+if not dark_mode:
+    light_checkbox_style = """
+    [data-testid="stCheckbox"] input[type="checkbox"] {
+      appearance: none;
+      -webkit-appearance: none;
+      width: 1rem;
+      height: 1rem;
+      background: #FFFFFF;
+      border: 1px solid #000000;
+      border-radius: 3px;
+      box-shadow: none;
+    }
+    [data-testid="stCheckbox"] input[type="checkbox"]:checked {
+      background: #FFFFFF url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m3 8 3 3 7-7' fill='none' stroke='%23000' stroke-width='2'/%3E%3C/svg%3E") center / 12px no-repeat;
+    }
+    [data-testid="stCheckbox"] input[type="checkbox"]:hover {
+      background-color: #FFFFFF;
+      border-color: #000000;
+      box-shadow: none;
+    }
+    """
+
 st.markdown(
     f"""
     <style>
@@ -96,6 +122,14 @@ st.markdown(
     .metric-label {{ color: var(--muted); font-size: .88rem; font-weight: 600; margin-bottom: .6rem; }}
     .metric-value {{ color: {theme['metric']}; font-size: 2.05rem; font-weight: 800; line-height: 1.1; }}
     .metric-note {{ color: var(--muted); font-size: .76rem; margin-top: .45rem; }}
+    [data-testid="stCheckbox"] input[type="checkbox"] {{
+      accent-color: var(--accent);
+      color-scheme: {"dark" if dark_mode else "light"};
+    }}
+    {light_checkbox_style}
+    .metric-card-link {{ display: block; color: inherit; text-decoration: none; }}
+    .metric-card-link:hover .metric-card {{ border-color: var(--accent); }}
+    .metric-card-link:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 15px; }}
     [data-testid="stVerticalBlockBorderWrapper"] {{ background: var(--surface); border: 1px solid var(--border) !important; border-radius: 13px; }}
     .priority-badge {{ display: inline-block; padding: .27rem .55rem; border-radius: 6px; font-size: .72rem; font-weight: 800; letter-spacing: .04em; margin-bottom: .5rem; }}
     .priority-high {{ background: {theme['high_bg']}; color: {theme['high_text']} !important; }}
@@ -122,6 +156,7 @@ def normalize_record(item: object) -> dict:
         return {}
     if isinstance(item, dict):
         return item
+    # Convert Pydantic records or simple objects to dictionaries for rendering.
     dump = getattr(item, "model_dump", None)
     if callable(dump):
         value = dump(mode="json")
@@ -169,12 +204,14 @@ def empty_state(message: str) -> None:
     st.markdown(f'<div class="empty-state">{escape(message)}</div>', unsafe_allow_html=True)
 
 
-def metric_card(label: str, value: object, note: str) -> None:
-    st.markdown(
+def metric_card(label: str, value: object, note: str, link_target: str | None = None) -> None:
+    card = (
         f'''<div class="metric-card"><div class="metric-label">{escape(label)}</div>
-        <div class="metric-value">{escape(str(value))}</div><div class="metric-note">{escape(note)}</div></div>''',
-        unsafe_allow_html=True,
+        <div class="metric-value">{escape(str(value))}</div><div class="metric-note">{escape(note)}</div></div>'''
     )
+    if link_target:
+        card = f'<a class="metric-card-link" href="#{escape(link_target)}">{card}</a>'
+    st.markdown(card, unsafe_allow_html=True)
 
 
 def email_reference(item: dict) -> str:
@@ -207,13 +244,13 @@ def render_overview(
         section_heading("Overview", "Your inbox at a glance")
         m1, m2, m3, m4 = st.columns(4, gap="medium")
         with m1:
-            metric_card("Emails analyzed", successful, email_note)
+            metric_card("Emails analyzed", successful, email_note, link_target="processing-inbox")
         with m2:
-            metric_card("Needs attention", priority_count, priority_note)
+            metric_card("Needs attention", priority_count, priority_note, link_target="needs-attention")
         with m3:
-            metric_card("Open action items", open_actions, action_note)
+            metric_card("Open action items", open_actions, action_note, link_target="action-items")
         with m4:
-            metric_card("Upcoming events", event_count, event_note)
+            metric_card("Upcoming events", event_count, event_note, link_target="upcoming-events")
 
 
 # =========================================================
@@ -244,18 +281,20 @@ def get_daily_report(overview_slot) -> dict:
         response.raise_for_status()
         response.encoding = "utf-8"
         for line in response.iter_lines(decode_unicode=True):
+            # SSE keep-alive comments and blank lines are not JSON events.
             if not line or not isinstance(line, str) or line.startswith(":") or not line.startswith("data:"):
                 continue
             payload = line[5:].strip()
             if not payload:
                 continue
             try:
-                event = json.loads(payload)
+                event = validate_sse_event(json.loads(payload))
             except json.JSONDecodeError as exc:
                 raise ValueError("Received invalid JSON from the streaming API.") from exc
 
             event_type = event.get("type")
             if event_type == "started":
+                # Initialize counts and show the report's total email count.
                 total = event.get("total", 0)
                 status.info(f"Processing {total} emails.")
                 progress.progress(0)
@@ -269,12 +308,14 @@ def get_daily_report(overview_slot) -> dict:
                     event_count=event_count,
                 )
             elif event_type == "progress":
+                # Progress events arrive before analysis finishes for each email.
                 total = event.get("total", total)
                 current = event.get("current", processed)
                 subject = event.get("subject", "Email")
                 status.info(f"Analyzing email {current} of {total}: {subject}")
                 progress.progress(min(current / total, 1.0) if total else 0)
             elif event_type == "email_completed":
+                # Add this result immediately, then refresh live dashboard metrics.
                 processed += 1
                 total = event.get("total", total)
                 analysis = event.get("analysis") or {}
@@ -321,6 +362,7 @@ def get_daily_report(overview_slot) -> dict:
                     event_count=event_count,
                 )
             elif event_type == "email_error":
+                # Failed messages count as processed, but not successful analyses.
                 processed += 1
                 total = event.get("total", total)
                 result = {
@@ -343,9 +385,16 @@ def get_daily_report(overview_slot) -> dict:
                     event_count=event_count,
                 )
             elif event_type == "completed":
+                # Keep the final backend report as the source of truth for totals.
                 final_report = event.get("report")
                 progress.progress(1.0)
-                status.success("Daily report generated successfully.")
+                if event.get("status") == "partial":
+                    status.warning(
+                        f"Report generated with {event.get('failed', 0)} email(s) "
+                        "that could not be analyzed."
+                    )
+                else:
+                    status.success("Daily report generated successfully.")
                 if isinstance(final_report, dict):
                     report_total = get_report_count(final_report, "total_emails", successful)
                     report_priorities = as_list(get_report_value(final_report, "priority_emails", []))
@@ -368,25 +417,8 @@ def get_daily_report(overview_slot) -> dict:
         raise ValueError("The stream ended before a valid final report was received.")
 
     inbox_section.empty()
-    with inbox_section.expander("Processing inbox", expanded=False):
-        st.markdown("Your emails are analyzed one at a time. Results appear as each analysis finishes.")
-        for result in inbox_results:
-            if result["type"] == "email_error":
-                st.warning(f"Could not analyze '{result['subject']}': {result['message']}")
-                continue
-            with st.container(border=True):
-                st.markdown(f"**{result['subject']}**")
-                st.markdown(
-                    f'<span class="priority-badge priority-{result["priority"]}">{result["priority"].upper()} PRIORITY</span>',
-                    unsafe_allow_html=True,
-                )
-                st.write(result["summary"])
-                if result["action_items"]:
-                    st.caption("Action items identified")
-                    for task_item in result["action_items"]:
-                        task = normalize_record(task_item).get("task", task_item)
-                        st.write(f"- {task}")
-                st.caption(f"Email {result['current']} of {result['total']}")
+    # Save per-email results so Streamlit reruns can render them without reconnecting.
+    st.session_state.processing_inbox_results = inbox_results
     return final_report
 
 
@@ -415,8 +447,10 @@ with header_left:
 with header_right:
     st.caption(f"Report view · {datetime.now().strftime('%d %b %Y')}")
     if st.button("↻ Refresh", use_container_width=True):
+        # Clear the cached report and task state to trigger a fresh backend request.
         st.session_state.pop("daily_report", None)
         st.session_state.pop("report_error", None)
+        st.session_state.pop("processing_inbox_results", None)
         for key in list(st.session_state.keys()):
             if isinstance(key, str) and key.startswith("task_done_"):
                 del st.session_state[key]
@@ -463,6 +497,7 @@ else:
 # Generate or reuse report
 # =========================================================
 if "daily_report" not in st.session_state and "report_error" not in st.session_state:
+    # Streamlit reruns this script after interactions; reuse a saved report until refresh.
     try:
         with st.spinner("Connecting to the email processing pipeline…"):
             st.session_state.daily_report = get_daily_report(overview_slot)
@@ -481,6 +516,27 @@ if "report_error" in st.session_state:
     st.error(st.session_state.report_error)
     st.info("Resolve the issue, then use **Refresh report** to try again.")
 elif "daily_report" in st.session_state:
+    st.markdown('<div id="processing-inbox"></div>', unsafe_allow_html=True)
+    with st.expander("Processing inbox", expanded=False):
+        st.markdown("Your emails are analyzed one at a time. Results appear as each analysis finishes.")
+        for result in st.session_state.get("processing_inbox_results", []):
+            if result["type"] == "email_error":
+                st.warning(f"Could not analyze '{result['subject']}': {result['message']}")
+                continue
+            with st.container(border=True):
+                st.markdown(f"**{result['subject']}**")
+                st.markdown(
+                    f'<span class="priority-badge priority-{result["priority"]}">{result["priority"].upper()} PRIORITY</span>',
+                    unsafe_allow_html=True,
+                )
+                st.write(result["summary"])
+                if result["action_items"]:
+                    st.caption("Action items identified")
+                    for task_item in result["action_items"]:
+                        task = normalize_record(task_item).get("task", task_item)
+                        st.write(f"- {task}")
+                st.caption(f"Email {result['current']} of {result['total']}")
+
     report = st.session_state.daily_report
     total = get_report_value(report, "total_emails", 0)
     important = [normalize_record(x) for x in as_list(get_report_value(report, "important_updates", []))]
@@ -493,6 +549,7 @@ elif "daily_report" in st.session_state:
     st.divider()
 
     # Needs attention — surface the most important content first.
+    st.markdown('<div id="needs-attention"></div>', unsafe_allow_html=True)
     section_heading("Needs Attention", "Start here: emails the assistant marked as high priority.")
     urgent = [x for x in priority_emails if str(x.get("priority", "medium")).lower() == "high"]
     attention_items = urgent or priority_emails[:3]
@@ -515,6 +572,7 @@ elif "daily_report" in st.session_state:
     st.divider()
 
     # Task list with session-scoped checkboxes.
+    st.markdown('<div id="action-items"></div>', unsafe_allow_html=True)
     section_heading("Action Items", "Check off tasks as you complete them. Checkmarks are kept for this Streamlit session only.")
     if actions:
         for i, item in enumerate(actions):
@@ -524,7 +582,7 @@ elif "daily_report" in st.session_state:
             with st.container(border=True):
                 c1, c2 = st.columns([5, 1])
                 with c1:
-                    st.checkbox(task, key=f"task_done_{i}")
+                    st.checkbox(task, key=f"task_done_{i}",)
                     metadata = []
                     if deadline:
                         metadata.append(f"Due: {deadline}")
@@ -551,6 +609,7 @@ elif "daily_report" in st.session_state:
         else:
             empty_state("No deadlines found.")
     with schedule_right:
+        st.markdown('<div id="upcoming-events"></div>', unsafe_allow_html=True)
         section_heading("Upcoming Events", "Meetings and scheduled commitments.")
         if events:
             for item in events:

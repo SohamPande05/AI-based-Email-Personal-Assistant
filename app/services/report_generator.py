@@ -1,4 +1,7 @@
 ''' Combines individual email analyses into a structured daily report.'''
+import logging
+import time
+
 from app.models.analysis import (
     DailyReport,
     EmailAnalysis,
@@ -9,10 +12,13 @@ from app.models.analysis import (
     ReportEvent,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def generate_daily_report(
     analyses: list[EmailAnalysis],
 ) -> DailyReport:
+    request_start = time.perf_counter()
 
     important_updates = []
     action_items = []
@@ -69,7 +75,7 @@ def generate_daily_report(
                 )
             )
 
-    return DailyReport(
+    report = DailyReport(
         total_emails=len(analyses),
         important_updates=important_updates,
         action_items=action_items,
@@ -77,3 +83,9 @@ def generate_daily_report(
         events=events,
         priority_emails=priority_emails,
     )
+    logger.info(
+        "report_generation_completed total_emails=%d duration_seconds=%.3f",
+        report.total_emails,
+        time.perf_counter() - request_start,
+    )
+    return report

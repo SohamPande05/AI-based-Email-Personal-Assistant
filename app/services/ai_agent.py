@@ -1,9 +1,33 @@
 """Configures the MAF agent with Ollama to analyze emails and extract structured insights."""
 
-from agent_framework import Agent
-from agent_framework.ollama import OllamaChatClient, OllamaChatOptions
-from app.models.analysis import EmailAnalysis
+import asyncio
+import logging
 import time
+
+from agent_framework import Agent
+from agent_framework.exceptions import (
+    AgentFrameworkException,
+    ChatClientException,
+    ChatClientInvalidAuthException,
+    ChatClientInvalidRequestException,
+    ChatClientInvalidResponseException,
+    ChatClientContentFilterException,
+)
+from agent_framework.ollama import OllamaChatClient, OllamaChatOptions
+from pydantic import ValidationError
+
+from app.models.analysis import EmailAnalysis, EmailAnalysisFields
+from app.models.email import Email
+
+
+logger = logging.getLogger(__name__)
+MAX_ANALYSIS_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = 0.5
+
+
+class EmailAnalysisError(RuntimeError):
+    """Raised when the AI agent cannot produce an email analysis."""
+
 
 def create_email_agent() -> Agent[OllamaChatOptions[None]]:
 
@@ -66,12 +90,13 @@ def create_email_agent() -> Agent[OllamaChatOptions[None]]:
                 Expected analysis:
                 {
                     "summary": "Manager requested submission of the project report by Friday at 5 PM with the final presentation attached.",
-                    "important": true,
-                    "priority": "HIGH",
+                    "category": "work",
+                    "is_important": true,
+                    "priority": "high",
                     "action_items": [
-                        "Complete the project report",
-                        "Attach the final presentation",
-                        "Submit the report by Friday at 5 PM"
+                        {"task": "Complete the project report", "deadline": "Friday, 5 PM"},
+                        {"task": "Attach the final presentation", "deadline": null},
+                        {"task": "Submit the report", "deadline": "Friday, 5 PM"}
                     ],
                     "deadlines": [
                         "Friday, 5 PM"
@@ -93,10 +118,11 @@ def create_email_agent() -> Agent[OllamaChatOptions[None]]:
                 Expected analysis:
                 {
                     "summary": "The weekly team meeting has been rescheduled to Thursday at 3 PM.",
-                    "important": true,
-                    "priority": "MEDIUM",
+                    "category": "work",
+                    "is_important": true,
+                    "priority": "medium",
                     "action_items": [
-                        "Attend the weekly team meeting on Thursday at 3 PM"
+                        {"task": "Attend the weekly team meeting", "deadline": null}
                     ],
                     "deadlines": [],
                     "events": [
@@ -119,8 +145,9 @@ def create_email_agent() -> Agent[OllamaChatOptions[None]]:
                 Expected analysis:
                 {
                     "summary": "HR confirmed that the application was successfully received and will be reviewed.",
-                    "important": false,
-                    "priority": "LOW",
+                    "category": "work",
+                    "is_important": false,
+                    "priority": "low",
                     "action_items": [],
                     "deadlines": [],
                     "events": []
@@ -131,15 +158,11 @@ def create_email_agent() -> Agent[OllamaChatOptions[None]]:
                                 ''',
         )
 
-
-async def analyze_email(email) -> EmailAnalysis:
-
-    agent = create_email_agent()
+async def analyze_email(email: Email) -> EmailAnalysis:
 
     prompt = f"""
                 Analyze the following email.
 
-                Email ID: {email.id}
                 Sender: {email.sender}
                 Subject: {email.subject}
                 Received At: {email.received_at}
@@ -149,21 +172,96 @@ async def analyze_email(email) -> EmailAnalysis:
             """
     
     request_start = time.perf_counter()
-    print("Starting email processing...")
-    
-    response = await agent.run(
-        prompt,
-        options={
-            "response_format": EmailAnalysis
-        },
-    )
-    print("Agent call completed")
-    total_time = time.perf_counter() - request_start
-    print(f"TOTAL REQUEST TIME: {total_time:.2f} seconds")
-    
-    if response.value is None:
-        raise ValueError(
-            f"Agent failed to produce structured analysis for {email.id}"
+    response = None
+    attempt = 0
+
+    for attempt in range(1, MAX_ANALYSIS_ATTEMPTS + 1):
+        try:
+            agent = create_email_agent()
+            response = await agent.run(
+                prompt,
+                options={"response_format": EmailAnalysisFields},
+            )
+        except AgentFrameworkException as exc:
+            duration = time.perf_counter() - request_start
+            status_code = getattr(exc, "status_code", None)
+            is_retryable = (
+                isinstance(exc, ChatClientException)
+                and not isinstance(
+                    exc,
+                    (
+                        ChatClientInvalidAuthException,
+                        ChatClientInvalidRequestException,
+                        ChatClientInvalidResponseException,
+                        ChatClientContentFilterException,
+                    ),
+                )
+                and (
+                    status_code is None
+                    or status_code == 429
+                    or (isinstance(status_code, int) and status_code >= 500)
+                )
+            )
+            if is_retryable and attempt < MAX_ANALYSIS_ATTEMPTS:
+                logger.warning(
+                    "email_analysis_retry email_id=%s attempt=%d/%d",
+                    email.id,
+                    attempt,
+                    MAX_ANALYSIS_ATTEMPTS,
+                )
+                await asyncio.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
+                continue
+
+            logger.exception(
+                "email_analysis_failed email_id=%s duration_seconds=%.3f attempts=%d",
+                email.id,
+                duration,
+                attempt,
+            )
+            raise EmailAnalysisError(
+                f"AI agent failed to analyze email '{email.id}': {exc}"
+            ) from exc
+        else:
+            break
+
+    response_value = getattr(response, "value", None)
+    if response_value is None:
+        duration = time.perf_counter() - request_start
+        logger.error(
+            "email_analysis_failed email_id=%s duration_seconds=%.3f attempts=%d "
+            "reason=missing_structured_output",
+            email.id,
+            duration,
+            attempt,
+        )
+        raise EmailAnalysisError(
+            f"AI agent returned no structured analysis for email '{email.id}'."
         )
 
-    return response.value
+    try:
+        analysis_fields = EmailAnalysisFields.model_validate(response_value)
+    except ValidationError as exc:
+        duration = time.perf_counter() - request_start
+        logger.exception(
+            "email_analysis_failed email_id=%s duration_seconds=%.3f attempts=%d "
+            "reason=invalid_structured_output",
+            email.id,
+            duration,
+            attempt,
+        )
+        raise EmailAnalysisError(
+            f"AI agent returned an invalid analysis for email '{email.id}'."
+        ) from exc
+
+    analysis = EmailAnalysis(
+        email_id=email.id,
+        **analysis_fields.model_dump(),
+    )
+
+    logger.info(
+        "email_analysis_completed email_id=%s duration_seconds=%.3f attempts=%d",
+        email.id,
+        time.perf_counter() - request_start,
+        attempt,
+    )
+    return analysis
