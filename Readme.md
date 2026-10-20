@@ -57,12 +57,14 @@ Email Personal Assistant POC/
 │   │   ├── __init__.py
 │   │   ├── analysis.py
 │   │   └── email.py
-│   └── services/
-│       ├── __init__.py
-│       ├── ai_agent.py
-│       ├── email_processor.py
-│       ├── gmail_client.py
-│       └── report_generator.py
+│   ├── services/
+│   │   ├── __init__.py
+│   │   ├── ai_agent.py
+│   │   ├── email_processor.py
+│   │   ├── gmail_client.py
+│   │   └── report_generator.py
+│   └── workflows/
+│       └── __init__.py
 ├── UI/
 │   └── streamlit_app.py
 ├── data/
@@ -148,7 +150,7 @@ This starts:
 - the FastAPI backend
 - the Streamlit frontend
 
-### Option 2: Run the backend only
+### Option 2: Run the API only
 
 ```powershell
 python -m uvicorn app.main:app --reload
@@ -195,5 +197,4 @@ This project currently supports two email sources:
 2. Real Gmail messages via the Gmail API client in `app/services/gmail_client.py`
 
 The default email processor loads sample data unless the app is configured to use live Gmail fetching.
-
 
