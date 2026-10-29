@@ -1,8 +1,43 @@
 import asyncio
+from datetime import datetime, timezone
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
+from sqlalchemy.orm import sessionmaker
 
 from app import run_pipeline
+from app.db.base import Base
+from app.db.repository import EmailRepository
+from app.models.analysis import EmailAnalysis
+from app.models.email import Email
+
+
+@pytest.fixture(autouse=True)
+def isolated_sqlite_repository(monkeypatch):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    repository = EmailRepository(
+        sessionmaker(bind=engine, expire_on_commit=False)
+    )
+    monkeypatch.setattr(run_pipeline, "create_repository_from_env", lambda: repository)
+    monkeypatch.setattr(run_pipeline, "mailbox_key_from_env", lambda: "test-mailbox")
+    yield
+    engine.dispose()
+
+
+def make_email() -> Email:
+    return Email(
+        id="email-1",
+        sender="sender@example.com",
+        subject="Subject",
+        received_at=datetime.now(timezone.utc),
+        body="Test body",
+    )
 
 
 def test_process_all_emails_reports_load_failure(monkeypatch):
@@ -20,7 +55,7 @@ def test_process_all_emails_reports_load_failure(monkeypatch):
 
 
 def test_process_all_emails_reports_analysis_failure(monkeypatch):
-    email = type("EmailStub", (), {"id": "email-1", "subject": "Subject"})()
+    email = make_email()
     failure = RuntimeError("model unavailable")
     monkeypatch.setattr(run_pipeline, "load_emails", lambda: [email])
 
@@ -40,8 +75,14 @@ def test_process_all_emails_reports_analysis_failure(monkeypatch):
 
 
 def test_process_all_emails_reports_report_generation_failure(monkeypatch):
-    email = type("EmailStub", (), {"id": "email-1", "subject": "Subject"})()
-    analysis = type("AnalysisStub", (), {"priority": "low", "is_important": False})()
+    email = make_email()
+    analysis = EmailAnalysis(
+        email_id=email.id,
+        summary="A test analysis.",
+        category="work",
+        is_important=False,
+        priority="low",
+    )
     failure = ValueError("invalid report data")
     monkeypatch.setattr(run_pipeline, "load_emails", lambda: [email])
 

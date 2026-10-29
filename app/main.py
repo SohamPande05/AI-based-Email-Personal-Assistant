@@ -4,9 +4,16 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from app.logging_config import configure_logging
+from app.db.repository import (
+    EmailAlreadyProcessing,
+    EmailRepository,
+    create_repository_from_env,
+    mailbox_key_from_env,
+)
 from app.services.email_processor import load_emails
 from app.services.ai_agent import analyze_email
 from app.services.report_generator import generate_daily_report
@@ -16,8 +23,36 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="AI Email Personal Assistant",
-    description="AI/ML based Email Personal Assistant using MAF and Llama 3.1:8B",
+    description="AI email assistant using Microsoft Agent Framework and Ollama",
 )
+
+
+def _prepare_persistence(emails: list):
+    repository = create_repository_from_env()
+    if repository is None:
+        return emails, None, None, {}
+
+    # Keep one copy of each source message before creating the run and checkpoints.
+    emails = list({email.id: email for email in emails}.values())
+    run_id, records = repository.start_run(mailbox_key_from_env(), emails)
+    return emails, repository, run_id, records
+
+
+def _require_run_id(run_id: uuid.UUID | None) -> uuid.UUID:
+    if run_id is None:
+        raise RuntimeError("Persistent email processing requires a run ID.")
+    return run_id
+
+
+def _reuse_analysis(repository: EmailRepository, run_id, record):
+    # A processed checkpoint is only reusable when its saved analysis is present.
+    analysis = repository.get_analysis(record.id)
+    if analysis is None:
+        raise RuntimeError(
+            f"Email '{record.source_message_id}' is marked processed but has no saved analysis."
+        )
+    repository.record_cached_success(run_id)
+    return analysis
 
 
 @app.get("/")
@@ -29,13 +64,14 @@ def root():
 
 @app.get("/daily-report")
 async def daily_report():
-    """Generate and return the complete report in one response."""
+    """Process all emails and return one complete report response."""
     request_start = time.perf_counter()
     stage = "loading emails"
     try:
         logger.info("[stage] Loading emails...")
         stage_start = time.perf_counter()
         emails = load_emails()
+        emails, repository, run_id, records = _prepare_persistence(emails)
         logger.info(
             f"[stage] Loaded {len(emails)} emails in "
             f"{time.perf_counter() - stage_start:.2f}s."
@@ -48,21 +84,66 @@ async def daily_report():
             logger.info(
                 f"[email {index}/{len(emails)}] Analyzing: {email.subject}",
             )
+            record = records.get(email.id) if repository else None
+            attempt_id = None
             try:
-                analysis = await analyze_email(email)
+                if repository and record:
+                    if record.status == "processed":
+                        active_run_id = _require_run_id(run_id)
+                        analysis = _reuse_analysis(repository, active_run_id, record)
+                        analyses.append(analysis)
+                        logger.info(
+                            "[email %d/%d] Reused saved analysis for %s.",
+                            index,
+                            len(emails),
+                            email.id,
+                        )
+                        continue
+                    # Claim the checkpoint so another request cannot analyze it too.
+                    active_run_id = _require_run_id(run_id)
+                    attempt_id = repository.mark_processing(active_run_id, record.id)
+                    if attempt_id is None:
+                        # The email may have finished after this run loaded its records.
+                        analysis = _reuse_analysis(repository, active_run_id, record)
+                    else:
+                        analysis = await analyze_email(email)
+                        repository.mark_processed(
+                            active_run_id,
+                            record.id,
+                            attempt_id,
+                            analysis,
+                        )
+                else:
+                    analysis = await analyze_email(email)
                 analyses.append(analysis)
                 logger.info(
                     f"[email {index}/{len(emails)}] Completed in "
                     f"{time.perf_counter() - email_start:.2f}s "
                     f"(priority={analysis.priority})."
                 )
-            except Exception:
+            except Exception as exc:
+                # Persist the failure before ending this all-or-nothing report request.
+                if repository and record and attempt_id:
+                    repository.mark_failed(
+                        _require_run_id(run_id),
+                        record.id,
+                        attempt_id,
+                        exc,
+                    )
+                elif repository and isinstance(exc, EmailAlreadyProcessing):
+                    repository.record_deferred_email(_require_run_id(run_id))
+                elif repository:
+                    repository.record_run_failure(_require_run_id(run_id))
+                if repository:
+                    repository.finish_run(_require_run_id(run_id))
                 logger.exception(
                     f"[email {index}/{len(emails)}] Failed after "
                     f"{time.perf_counter() - email_start:.2f}s."
                 )
                 raise
 
+        if repository:
+            repository.finish_run(_require_run_id(run_id))
         stage = "generating report"
         logger.info("[stage] Generating daily report...")
         report_start = time.perf_counter()
@@ -74,6 +155,7 @@ async def daily_report():
         return report
 
     except Exception as exc:
+        # Keep implementation details in server logs, not in the HTTP response.
         logger.exception("Failed while %s. Failed to generate daily report.", stage)
         raise HTTPException(
             status_code=500,
@@ -82,12 +164,12 @@ async def daily_report():
 
 
 def format_sse(data: dict) -> str:
-    """Format data as a Server-Sent Event."""
+    """Format one JSON event using the SSE data-field framing."""
     return f"data: {json.dumps(data, default=str)}\n\n"
 
 
 async def daily_report_event_stream():
-    """Stream email processing progress and the final report."""
+    """Yield per-email progress/results, then a complete or partial report."""
     analyses = []
     failed_count = 0
     request_start = time.perf_counter()
@@ -97,6 +179,7 @@ async def daily_report_event_stream():
         logger.info("[stage] Loading emails...")
         stage_start = time.perf_counter()
         emails = load_emails()
+        emails, repository, run_id, records = _prepare_persistence(emails)
         total = len(emails)
         logger.info(
             f"[stage] Loaded {total} emails in "
@@ -104,6 +187,7 @@ async def daily_report_event_stream():
         )
         stage = "analyzing emails"
 
+        # Tell clients the work size before emitting per-email progress.
         yield format_sse({
             "type": "started",
             "total": total,
@@ -124,6 +208,91 @@ async def daily_report_event_stream():
             })
 
             # Run analysis while periodically sending keep-alive comments.
+            record = records.get(email.id) if repository else None
+            attempt_id = None
+            if repository and record and record.status == "processed":
+                try:
+                    active_run_id = _require_run_id(run_id)
+                    analysis = _reuse_analysis(repository, active_run_id, record)
+                except Exception:
+                    failed_count += 1
+                    repository.record_run_failure(_require_run_id(run_id))
+                    logger.exception(
+                        "Unable to load saved analysis for email %s.",
+                        email.id,
+                    )
+                    yield format_sse({
+                        "type": "email_error",
+                        "current": index,
+                        "total": total,
+                        "subject": email.subject,
+                        "message": "Saved email analysis could not be loaded.",
+                    })
+                    continue
+                analyses.append(analysis)
+                logger.info(
+                    "[email %d/%d] Reused saved analysis for %s.",
+                    index,
+                    total,
+                    email.id,
+                )
+                yield format_sse({
+                    "type": "email_completed",
+                    "current": index,
+                    "total": total,
+                    "subject": email.subject,
+                    "analysis": analysis.model_dump(mode="json"),
+                })
+                continue
+
+            if repository and record:
+                try:
+                    active_run_id = _require_run_id(run_id)
+                    attempt_id = repository.mark_processing(active_run_id, record.id)
+                except EmailAlreadyProcessing:
+                    # Another active request owns this checkpoint; report it and continue.
+                    failed_count += 1
+                    repository.record_deferred_email(_require_run_id(run_id))
+                    logger.warning("Email %s is already being processed.", email.id)
+                    yield format_sse({
+                        "type": "email_error",
+                        "current": index,
+                        "total": total,
+                        "subject": email.subject,
+                        "message": "This email is already being processed by another request.",
+                    })
+                    continue
+
+                if attempt_id is None:
+                    try:
+                        analysis = _reuse_analysis(
+                            repository,
+                            _require_run_id(run_id),
+                            record,
+                        )
+                    except Exception:
+                        failed_count += 1
+                        repository.record_run_failure(_require_run_id(run_id))
+                        logger.exception("Unable to load saved analysis for email %s.", email.id)
+                        yield format_sse({
+                            "type": "email_error",
+                            "current": index,
+                            "total": total,
+                            "subject": email.subject,
+                            "message": "Saved email analysis could not be loaded.",
+                        })
+                        continue
+                    analyses.append(analysis)
+                    yield format_sse({
+                        "type": "email_completed",
+                        "current": index,
+                        "total": total,
+                        "subject": email.subject,
+                        "analysis": analysis.model_dump(mode="json"),
+                    })
+                    continue
+
+            # Keep the connection alive during slow model calls so clients do not time out.
             task = asyncio.create_task(analyze_email(email))
             try:
                 while not task.done():
@@ -139,6 +308,14 @@ async def daily_report_event_stream():
 
                 try:
                     analysis = task.result()
+                    if repository and record and attempt_id:
+                        active_run_id = _require_run_id(run_id)
+                        repository.mark_processed(
+                            active_run_id,
+                            record.id,
+                            attempt_id,
+                            analysis,
+                        )
                     analyses.append(analysis)
                     logger.info(
                         f"[email {index}/{total}] Completed in "
@@ -154,8 +331,15 @@ async def daily_report_event_stream():
                         "analysis": analysis.model_dump(mode="json"),
                     })
 
-                except Exception:
+                except Exception as exc:
                     failed_count += 1
+                    if repository and record and attempt_id:
+                        repository.mark_failed(
+                            _require_run_id(run_id),
+                            record.id,
+                            attempt_id,
+                            exc,
+                        )
                     logger.exception(
                         f"[email {index}/{total}] Failed after "
                         f"{time.perf_counter() - email_start:.2f}s."
@@ -173,6 +357,8 @@ async def daily_report_event_stream():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+        if repository:
+            repository.finish_run(_require_run_id(run_id))
         stage = "generating report"
         logger.info("[stage] Generating daily report...")
         report_start = time.perf_counter()
@@ -183,6 +369,7 @@ async def daily_report_event_stream():
             f"{time.perf_counter() - request_start:.2f}s."
         )
 
+        # Failed messages are excluded from the report, so expose partial completion.
         yield format_sse({
             "type": "completed",
             "status": "partial" if failed_count else "success",
@@ -192,6 +379,7 @@ async def daily_report_event_stream():
         })
 
     except Exception:
+        # The stream is already open; return an SSE error event instead of an HTTP error.
         logger.exception("Failed while %s. Failed to generate daily report stream.", stage)
         yield format_sse({
             "type": "error",
@@ -201,7 +389,7 @@ async def daily_report_event_stream():
 
 @app.get("/daily-report/stream")
 async def stream_daily_report():
-    """Stream progress and results using Server-Sent Events."""
+    """Expose the report event generator as an SSE HTTP response."""
     return StreamingResponse(
         daily_report_event_stream(),
         media_type="text/event-stream",

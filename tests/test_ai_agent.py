@@ -35,6 +35,37 @@ def make_analysis_fields() -> EmailAnalysisFields:
     )
 
 
+def test_create_email_agent_uses_configured_ollama_model(monkeypatch):
+    created_client = {}
+    monkeypatch.setenv("OLLAMA_MODEL", "configured-model:latest")
+    monkeypatch.setattr(
+        ai_agent,
+        "OllamaChatClient",
+        lambda **kwargs: created_client.update(kwargs) or object(),
+    )
+    monkeypatch.setattr(ai_agent, "Agent", lambda **kwargs: kwargs)
+
+    agent = ai_agent.create_email_agent()
+
+    assert created_client == {"model": "configured-model:latest"}
+    assert agent["client"] is not None
+
+
+def test_create_email_agent_uses_approved_default_model(monkeypatch):
+    created_client = {}
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+    monkeypatch.setattr(
+        ai_agent,
+        "OllamaChatClient",
+        lambda **kwargs: created_client.update(kwargs) or object(),
+    )
+    monkeypatch.setattr(ai_agent, "Agent", lambda **kwargs: kwargs)
+
+    ai_agent.create_email_agent()
+
+    assert created_client == {"model": "llama3.1:8b"}
+
+
 def test_analyze_email_returns_structured_result(monkeypatch, caplog):
     expected = make_analysis_fields()
 

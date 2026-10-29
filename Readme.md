@@ -30,6 +30,27 @@ The goal is to help a user quickly understand what matters most in their inbox w
 - FastAPI endpoints for JSON and streaming responses
 - Streamlit dashboard for viewing the generated report
 - Gmail API client support for fetching live messages
+- SQLite persistence for email analysis results and processing history
+
+## AI model configuration
+
+The approved model provider is Ollama, using the
+[Microsoft Agent Framework Ollama connector](https://github.com/microsoft/agent-framework/blob/main/python/packages/ollama/README.md)
+(`agent-framework-ollama`). The model defaults to `llama3.1:8b`; set
+`OLLAMA_MODEL` to use a different Ollama model tag. An earlier proposal
+included Gemini, but Ollama is the approved configuration; no separate reason
+for that change was supplied.
+
+The pinned connector supports `agent-framework-core>=1.13,<2` and requires
+`ollama>=0.5.3,<0.5.4`. The project's core version is within that supported
+range, and `requirements.txt` pins the compatible Ollama client version.
+
+In PowerShell, pull the configured model before starting the application:
+
+```powershell
+$env:OLLAMA_MODEL = "llama3.1:8b"
+ollama pull $env:OLLAMA_MODEL
+```
 
 ## Tech Stack
 
@@ -42,6 +63,7 @@ The goal is to help a user quickly understand what matters most in their inbox w
 - Agent Framework
 - Ollama / local LLM support
 - Python-dotenv
+- SQLite, SQLAlchemy, and Alembic
 - BeautifulSoup
 - Pytest
 
@@ -106,11 +128,8 @@ Before running the project:
 - Ollama installed and running locally
 - Optional: Google Cloud Gmail OAuth credentials for live inbox access
 
-If you want to run the local LLM model used by the app, pull a model such as:
-
-```powershell
-ollama pull llama3.1:8b
-```
+Ollama must be installed and running locally. See [AI model configuration](#ai-model-configuration)
+for the approved model and setup instructions.
 
 ## Setup
 
@@ -219,6 +238,35 @@ Run the test suite with:
 python -m pytest
 ```
 
+## Persistent storage and deduplication
+
+The application uses SQLite for persistent storage. By default, its database
+file is `data/email_assistant.db`; override this location with
+`SQLITE_DATABASE_PATH`. No database server or connection URL is required.
+
+Apply the schema migration once before starting the app, and set a stable key
+for the mailbox:
+
+```powershell
+$env:SQLITE_DATABASE_PATH = "data/email_assistant.db"
+$env:MAILBOX_KEY = "my-gmail-account"
+.\.venv\Scripts\alembic.exe upgrade head
+python run.py
+```
+
+Use a distinct, stable `MAILBOX_KEY` for each Gmail account. Emails are
+deduplicated by `(mailbox, source message ID)`. The database stores sender,
+subject, received time, processing status, analysis, tasks, and run/attempt
+history; it does not store email bodies or raw error messages. Processed
+analyses are reused on later runs. Pending or failed emails can be processed
+again, and checkpoints left in `processing` for more than ten minutes are
+recovered as pending.
+
+The initial migration is in `migrations/versions`. Back up the SQLite database
+file to preserve processing history. Database records do not yet have an
+automatic retention/deletion policy. The application does not automatically
+import records from a previous PostgreSQL database; export/import is needed if
+you have data there that you want to keep.
 ## Data Sources
 
 The application currently uses Gmail as its email source:

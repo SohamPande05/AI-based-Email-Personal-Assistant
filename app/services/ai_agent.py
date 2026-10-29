@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import time
 
 from agent_framework import Agent
@@ -21,6 +22,7 @@ from app.models.email import Email
 
 
 logger = logging.getLogger(__name__)
+DEFAULT_OLLAMA_MODEL = "llama3.1:8b"
 MAX_ANALYSIS_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 0.5
 
@@ -32,7 +34,7 @@ class EmailAnalysisError(RuntimeError):
 def create_email_agent() -> Agent[OllamaChatOptions[None]]:
 
     client = OllamaChatClient(
-        model="llama3.1:8b",
+        model=os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
     )
 
     return Agent(

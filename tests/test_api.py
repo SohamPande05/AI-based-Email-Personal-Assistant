@@ -2,9 +2,16 @@
 import json
 from datetime import datetime
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.pool import StaticPool
+from sqlalchemy.orm import sessionmaker
 
 from app import main as api
+from app.db.base import Base
+from app.db.models import ProcessingAttemptRecord
+from app.db.repository import EmailRepository
 from app.main import app
 from app.models.analysis import EmailAnalysis
 from app.models.email import Email
@@ -12,6 +19,23 @@ from app.services.sse_protocol import validate_sse_event
 
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolated_sqlite_repository(monkeypatch):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    repository = EmailRepository(
+        sessionmaker(bind=engine, expire_on_commit=False)
+    )
+    monkeypatch.setattr(api, "create_repository_from_env", lambda: repository)
+    monkeypatch.setattr(api, "mailbox_key_from_env", lambda: "test-mailbox")
+    yield
+    engine.dispose()
 
 
 def test_root():
@@ -81,6 +105,42 @@ def test_daily_report_returns_generated_report(monkeypatch):
     assert response.status_code == 200
     assert response.json()["total_emails"] == 2
     assert response.json()["priority_emails"] == []
+
+
+def test_daily_report_reuses_saved_analysis_on_next_request(monkeypatch):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    repository = EmailRepository(
+        sessionmaker(bind=engine, expire_on_commit=False)
+    )
+    emails = [make_email("persisted-email")]
+    calls = []
+
+    async def analyze(email):
+        calls.append(email.id)
+        return make_analysis(email.id)
+
+    monkeypatch.setattr(api, "load_emails", lambda: emails)
+    monkeypatch.setattr(api, "analyze_email", analyze)
+    monkeypatch.setattr(api, "create_repository_from_env", lambda: repository)
+    monkeypatch.setattr(api, "mailbox_key_from_env", lambda: "test-mailbox")
+
+    first_response = client.get("/daily-report")
+    second_response = client.get("/daily-report")
+
+    assert first_response.status_code == 200
+    assert second_response.status_code == 200
+    assert first_response.json() == second_response.json()
+    assert calls == ["persisted-email"]
+    with sessionmaker(bind=engine)() as session:
+        attempts = session.scalars(select(ProcessingAttemptRecord)).all()
+        assert len(attempts) == 1
+        assert attempts[0].status == "succeeded"
+    engine.dispose()
 
 
 def test_stream_hides_report_setup_error(monkeypatch):
