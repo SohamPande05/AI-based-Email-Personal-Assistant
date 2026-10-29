@@ -4,9 +4,10 @@ A Python-based proof-of-concept personal email assistant that processes emails, 
 
 ## Overview
 
-This project demonstrates an end-to-end email triage workflow:
+This project processes messages from the authorized Gmail inbox through an
+end-to-end email triage workflow:
 
-- load emails from sample JSON data or a live Gmail inbox
+- retrieve messages from the Gmail inbox
 - validate the message structure with Pydantic models
 - analyze each email with an AI agent
 - extract important updates, decisions, deadlines, and follow-ups
@@ -29,7 +30,7 @@ The goal is to help a user quickly understand what matters most in their inbox w
 - Daily report aggregation across multiple emails
 - FastAPI endpoints for JSON and streaming responses
 - Streamlit dashboard for viewing the generated report
-- Gmail API client support for fetching live messages
+- Gmail API integration as the application's email source
 - SQLite persistence for email analysis results and processing history
 
 ## AI model configuration
@@ -37,9 +38,12 @@ The goal is to help a user quickly understand what matters most in their inbox w
 The approved model provider is Ollama, using the
 [Microsoft Agent Framework Ollama connector](https://github.com/microsoft/agent-framework/blob/main/python/packages/ollama/README.md)
 (`agent-framework-ollama`). The model defaults to `llama3.1:8b`; set
-`OLLAMA_MODEL` to use a different Ollama model tag. An earlier proposal
-included Gemini, but Ollama is the approved configuration; no separate reason
-for that change was supplied.
+`OLLAMA_MODEL` to use a different Ollama model tag. The initial prototype used
+Gemini Flash's free tier, but 503 service-unavailable errors during high load
+and 429 quota/credit exhaustion made analysis dependent on external availability
+and free-tier limits. We switched to local Llama 3.1:8B with Ollama for more
+reliable POC development, independence from hosted quotas, and local processing
+of email data.
 
 The pinned connector supports `agent-framework-core>=1.13,<2` and requires
 `ollama>=0.5.3,<0.5.4`. The project's core version is within that supported
@@ -90,14 +94,14 @@ Email Personal Assistant POC/
 ├── UI/
 │   └── streamlit_app.py
 ├── data/
-│   └── sample_emails.json
+│   └── sample_emails.json     # legacy sample data; not used by the pipeline
 ├── tests/
 │   ├── test_api.py
 │   ├── test_models.py
 │   └── test_report.py
 ├── .gitignore
 ├── README.md
-├── credentials.json        # optional Gmail OAuth credentials
+├── credentials.json        # required Gmail OAuth client credentials
 ├── token.json              # generated after Gmail auth
 ├── requirements.txt
 ├── run.py
@@ -107,7 +111,7 @@ Email Personal Assistant POC/
 ## Workflow
 
 ```text
-Sample JSON emails / Gmail inbox
+Gmail inbox
         ↓
 Email validation (Pydantic)
         ↓
@@ -126,7 +130,7 @@ Before running the project:
 
 - Python 3.10 or newer
 - Ollama installed and running locally
-- Optional: Google Cloud Gmail OAuth credentials for live inbox access
+- Google Cloud Gmail OAuth credentials for inbox access
 
 Ollama must be installed and running locally. See [AI model configuration](#ai-model-configuration)
 for the approved model and setup instructions.
@@ -146,9 +150,9 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 3. Configure Gmail credentials (optional)
+### 3. Configure Gmail credentials
 
-If you want to fetch real messages from Gmail, place your OAuth client credentials in:
+Place your Gmail OAuth client credentials in:
 
 ```text
 credentials.json
@@ -229,8 +233,9 @@ can no longer be refreshed.
   and attempt count, Gmail retries, and successful report generation latency.
 - Logs are written to `logs/email_assistant.log` and also shown in the terminal.
   The log file is append-only; the `logs/` directory is excluded from Git.
-  Logs may include email subjects, report content, and error details, so protect
-  the file as private data.
+  Application logs contain operational counts, durations, and error categories;
+  they do not include email subjects, message bodies, report content, credentials,
+  or exception messages.
 
 Run the test suite with:
 
@@ -267,11 +272,29 @@ file to preserve processing history. Database records do not yet have an
 automatic retention/deletion policy. The application does not automatically
 import records from a previous PostgreSQL database; export/import is needed if
 you have data there that you want to keep.
-## Data Sources
+## Gmail Inbox
 
-The application currently uses Gmail as its email source:
+```powershell
+$env:GMAIL_MAX_RESULTS = "10"
+python run.py
+```
 
-1. Gmail messages via the Gmail API client in `app/services/gmail_client.py`
+Gmail is the application's only email source. The first run prompts for Google
+sign-in and saves a local `token.json` file. `GMAIL_MAX_RESULTS` controls the
+total message limit per run and defaults to 10; it must be a positive integer.
+Gmail requests pages of up to 5 messages, searches the Inbox, and excludes spam
+and trash. Archived messages are not included. For example, set
+`$env:GMAIL_MAX_RESULTS = "20"` to process up to 20 messages in a run. The
+legacy `data/sample_emails.json` file remains in the repository but is not
+loaded by any application pipeline.
 
-`data/sample_emails.json` remains available as sample data but is no longer read
-by the application pipeline.
+Both report endpoints accept an optional UTC calendar date to process only
+messages received on that date:
+
+```text
+/daily-report?date=2026-10-29
+/daily-report/stream?date=2026-10-29
+```
+
+When omitted, the endpoints process the selected source without a date filter.
+For Gmail, the configured message limit applies to messages matching the date.

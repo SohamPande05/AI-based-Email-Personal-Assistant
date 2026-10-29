@@ -1,6 +1,6 @@
 '''Tests Pydantic email and analysis models for correct validation.'''
 import json
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -107,6 +107,27 @@ def test_daily_report_returns_generated_report(monkeypatch):
     assert response.json()["priority_emails"] == []
 
 
+def test_daily_report_passes_selected_date_to_loader(monkeypatch):
+    selected_dates = []
+
+    def load_for_date(*, selected_date):
+        selected_dates.append(selected_date)
+        return []
+
+    monkeypatch.setattr(api, "load_emails", load_for_date)
+
+    response = client.get("/daily-report?date=2026-10-29")
+
+    assert response.status_code == 200
+    assert selected_dates == [date(2026, 10, 29)]
+
+
+def test_daily_report_rejects_invalid_date():
+    response = client.get("/daily-report?date=not-a-date")
+
+    assert response.status_code == 422
+
+
 def test_daily_report_reuses_saved_analysis_on_next_request(monkeypatch):
     engine = create_engine(
         "sqlite://",
@@ -193,4 +214,24 @@ def test_stream_reports_partial_completion(monkeypatch, caplog):
     assert "[stage] Loaded 2 emails in " in logged_messages
     assert "[email 1/2] Completed in " in logged_messages
     assert "[email 2/2] Failed after " in logged_messages
+    assert "Subject email-1" not in logged_messages
+    assert "Subject email-2" not in logged_messages
+    assert "sensitive model error" not in logged_messages
     assert "[stage] Report generated in " in logged_messages
+
+
+def test_stream_passes_selected_date_to_loader(monkeypatch):
+    selected_dates = []
+
+    def load_for_date(*, selected_date):
+        selected_dates.append(selected_date)
+        return []
+
+    monkeypatch.setattr(api, "load_emails", load_for_date)
+
+    response = client.get("/daily-report/stream?date=2026-10-29")
+    events = parse_sse_events(response.text)
+
+    assert selected_dates == [date(2026, 10, 29)]
+    assert events[0]["type"] == "started"
+    assert events[-1]["type"] == "completed"

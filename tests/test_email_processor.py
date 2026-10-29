@@ -1,49 +1,63 @@
-import json
+from datetime import date
 
 import pytest
-from pydantic import ValidationError
 
 from app.services.email_processor import EmailLoadError, load_emails
 
 
-def test_load_emails_missing_file_reports_read_error(tmp_path):
-    path = tmp_path / "missing.json"
+def test_load_emails_uses_gmail_with_default_limit(monkeypatch):
+    requested_limits = []
 
-    with pytest.raises(EmailLoadError, match="Unable to read email data file"):
-        load_emails(str(path))
+    def fake_fetch_emails(*, max_results, received_on):
+        requested_limits.append((max_results, received_on))
+        return []
 
+    monkeypatch.setattr(
+        "app.services.email_processor.fetch_emails",
+        fake_fetch_emails,
+    )
 
-def test_load_emails_invalid_json_reports_location(tmp_path):
-    path = tmp_path / "emails.json"
-    path.write_text("{invalid", encoding="utf-8")
-
-    with pytest.raises(EmailLoadError, match="line 1, column 2") as exc_info:
-        load_emails(str(path))
-
-    assert isinstance(exc_info.value.__cause__, json.JSONDecodeError)
-
-
-def test_load_emails_requires_json_array(tmp_path):
-    path = tmp_path / "emails.json"
-    path.write_text('{"id": "email-1"}', encoding="utf-8")
-
-    with pytest.raises(EmailLoadError, match="must contain a JSON array"):
-        load_emails(str(path))
+    assert load_emails() == []
+    assert requested_limits == [(10, None)]
 
 
-def test_load_emails_reports_invalid_record_index(tmp_path):
-    path = tmp_path / "emails.json"
-    path.write_text('[{"id": "email-1"}]', encoding="utf-8")
+def test_load_emails_uses_configured_limit(monkeypatch):
+    requested_limits = []
+    monkeypatch.setenv("GMAIL_MAX_RESULTS", "15")
 
-    with pytest.raises(EmailLoadError, match="record at index 0") as exc_info:
-        load_emails(str(path))
+    def fake_fetch_emails(*, max_results, received_on):
+        requested_limits.append((max_results, received_on))
+        return []
 
-    assert isinstance(exc_info.value.__cause__, ValidationError)
+    monkeypatch.setattr(
+        "app.services.email_processor.fetch_emails",
+        fake_fetch_emails,
+    )
+
+    assert load_emails() == []
+    assert requested_limits == [(15, None)]
 
 
-def test_load_emails_reports_invalid_utf8(tmp_path):
-    path = tmp_path / "emails.json"
-    path.write_bytes(b"\xff")
+def test_load_emails_passes_selected_date_to_gmail(monkeypatch):
+    received_dates = []
+    selected_date = date(2026, 10, 29)
 
-    with pytest.raises(EmailLoadError, match="not valid UTF-8"):
-        load_emails(str(path))
+    def fake_fetch_emails(*, max_results, received_on):
+        received_dates.append(received_on)
+        return []
+
+    monkeypatch.setattr(
+        "app.services.email_processor.fetch_emails",
+        fake_fetch_emails,
+    )
+
+    assert load_emails(selected_date=selected_date) == []
+    assert received_dates == [selected_date]
+
+
+@pytest.mark.parametrize("configured_limit", ["invalid", "0", "-2"])
+def test_load_emails_rejects_invalid_gmail_limit(monkeypatch, configured_limit):
+    monkeypatch.setenv("GMAIL_MAX_RESULTS", configured_limit)
+
+    with pytest.raises(EmailLoadError, match="GMAIL_MAX_RESULTS must be"):
+        load_emails()

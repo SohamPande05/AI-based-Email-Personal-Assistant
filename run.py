@@ -116,7 +116,10 @@ def main() -> int:
         logger.info("Stopping both servers...")
         return 130
     except (OSError, RuntimeError) as exc:
-        logger.exception("Unable to start or supervise the services: %s", exc)
+        logger.error(
+            "Unable to start or supervise the services; error_type=%s.",
+            type(exc).__name__,
+        )
         return 1
 
 

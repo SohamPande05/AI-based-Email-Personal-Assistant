@@ -2,7 +2,7 @@ import base64
 import binascii
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.header import decode_header, make_header
 from pathlib import Path
 
@@ -30,6 +30,9 @@ SCOPES = [
 logger = logging.getLogger(__name__)
 MAX_REQUEST_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 0.5
+DEFAULT_GMAIL_QUERY = "in:inbox -in:spam -in:trash"
+DEFAULT_MAX_RESULTS = 10
+GMAIL_PAGE_SIZE = 5
 
 
 class GmailClientError(RuntimeError):
@@ -197,103 +200,139 @@ def extract_body(payload: dict) -> str:
     return ""
 
 
-def fetch_emails(
-    query: str = "in:anywhere",
-    max_results: int = 4,
-) -> list[Email]:
+def _email_from_message(message: dict, index: int) -> Email:
+    try:
+        message_id = message.get("id")
+        if not isinstance(message_id, str) or not message_id:
+            raise ValueError("Gmail message is missing its ID.")
 
-    service = get_gmail_service()
+        payload = message.get("payload", {})
+        if not isinstance(payload, dict):
+            raise ValueError("Gmail message payload must be an object.")
 
-    response = _execute_request(
-        service.users()
-        .messages()
-        .list(
-            userId="me",
-            q=query,
-            maxResults=max_results,
-        ),
-        "list messages",
-    )
+        raw_headers = payload.get("headers", [])
+        if not isinstance(raw_headers, list):
+            raise ValueError("Gmail message headers must be an array.")
 
-    message_refs = response.get("messages", [])
-    if not isinstance(message_refs, list):
-        raise GmailClientError("Gmail returned an invalid list of messages.")
+        headers = {}
+        for header in raw_headers:
+            if not isinstance(header, dict):
+                raise ValueError("Gmail message header must be an object.")
+            name = header.get("name")
+            value = header.get("value")
+            if not isinstance(name, str) or not isinstance(value, str):
+                raise ValueError("Gmail message header is missing its name or value.")
+            headers[name.lower()] = value
 
-    emails = []
-
-    for index, message_ref in enumerate(message_refs):
-        if (
-            not isinstance(message_ref, dict)
-            or not isinstance(message_ref.get("id"), str)
-            or not message_ref["id"]
-        ):
-            raise GmailClientError(
-                f"Gmail returned an invalid message reference at index {index}."
-            )
-
-        message = _execute_request(
-            service.users()
-            .messages()
-            .get(
-                userId="me",
-                id=message_ref["id"],
-                format="full",
-            ),
-            f"retrieve message {message_ref['id']!r}",
+        timestamp_ms = int(message["internalDate"])
+        received_at = datetime.fromtimestamp(
+            timestamp_ms / 1000,
+            tz=timezone.utc,
         )
 
-        try:
-            message_id = message.get("id")
-            if not isinstance(message_id, str) or not message_id:
-                raise ValueError("Gmail message is missing its ID.")
+        return Email(
+            id=message_id,
+            sender=decode_header_value(headers.get("from", "")),
+            subject=decode_header_value(headers.get("subject", "")),
+            received_at=received_at,
+            body=extract_body(payload),
+        )
+    except (
+        binascii.Error,
+        KeyError,
+        LookupError,
+        OverflowError,
+        OSError,
+        TypeError,
+        UnicodeError,
+        ValueError,
+        ValidationError,
+    ) as exc:
+        raise GmailClientError(
+            f"Gmail returned an invalid message at index {index}."
+        ) from exc
 
-            payload = message.get("payload", {})
-            if not isinstance(payload, dict):
-                raise ValueError("Gmail message payload must be an object.")
 
-            raw_headers = payload.get("headers", [])
-            if not isinstance(raw_headers, list):
-                raise ValueError("Gmail message headers must be an array.")
+def fetch_emails(
+    query: str = DEFAULT_GMAIL_QUERY,
+    max_results: int = DEFAULT_MAX_RESULTS,
+    received_on: date | None = None,
+) -> list[Email]:
+    if (
+        isinstance(max_results, bool)
+        or not isinstance(max_results, int)
+        or max_results < 1
+    ):
+        raise ValueError("max_results must be a positive integer.")
 
-            headers = {}
-            for header in raw_headers:
-                if not isinstance(header, dict):
-                    raise ValueError("Gmail message header must be an object.")
-                name = header.get("name")
-                value = header.get("value")
-                if not isinstance(name, str) or not isinstance(value, str):
-                    raise ValueError("Gmail message header is missing its name or value.")
-                headers[name.lower()] = value
+    service = get_gmail_service()
+    emails = []
+    page_token = None
+    message_index = 0
+    search_query = query
+    if received_on is not None:
+        search_start = received_on - timedelta(days=1)
+        search_end = received_on + timedelta(days=2)
+        search_query = (
+            f"{query} after:{search_start:%Y/%m/%d} "
+            f"before:{search_end:%Y/%m/%d}"
+        )
 
-            timestamp_ms = int(message["internalDate"])
-            received_at = datetime.fromtimestamp(
-                timestamp_ms / 1000,
-                tz=timezone.utc,
+    while len(emails) < max_results:
+        remaining = max_results - len(emails)
+        list_params = {
+            "userId": "me",
+            "q": search_query,
+            "maxResults": (
+                GMAIL_PAGE_SIZE
+                if received_on is not None
+                else min(GMAIL_PAGE_SIZE, remaining)
+            ),
+        }
+        if page_token is not None:
+            list_params["pageToken"] = page_token
+
+        response = _execute_request(
+            service.users().messages().list(**list_params),
+            "list messages",
+        )
+        page_refs = response.get("messages", [])
+        if not isinstance(page_refs, list):
+            raise GmailClientError("Gmail returned an invalid list of messages.")
+        for message_ref in page_refs:
+            if (
+                not isinstance(message_ref, dict)
+                or not isinstance(message_ref.get("id"), str)
+                or not message_ref["id"]
+            ):
+                raise GmailClientError(
+                    f"Gmail returned an invalid message reference at index {message_index}."
+                )
+
+            message = _execute_request(
+                service.users()
+                .messages()
+                .get(
+                    userId="me",
+                    id=message_ref["id"],
+                    format="full",
+                ),
+                "retrieve message",
             )
+            email = _email_from_message(message, message_index)
+            message_index += 1
 
-            email = Email(
-                id=message_id,
-                sender=decode_header_value(headers.get("from", "")),
-                subject=decode_header_value(headers.get("subject", "")),
-                received_at=received_at,
-                body=extract_body(payload),
-            )
-        except (
-            binascii.Error,
-            KeyError,
-            LookupError,
-            OverflowError,
-            OSError,
-            TypeError,
-            UnicodeError,
-            ValueError,
-            ValidationError,
-        ) as exc:
-            raise GmailClientError(
-                f"Gmail returned an invalid message at index {index}."
-            ) from exc
+            if (
+                received_on is None
+                or email.received_at.astimezone(timezone.utc).date() == received_on
+            ):
+                emails.append(email)
+                if len(emails) == max_results:
+                    break
 
-        emails.append(email)
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
 
     return emails
         

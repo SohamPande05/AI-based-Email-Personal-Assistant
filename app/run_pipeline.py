@@ -48,7 +48,9 @@ async def process_all_emails():
     for index, email in enumerate(emails, start=1):
         email_start = time.perf_counter()
         logger.info(
-            f"[email {index}/{len(emails)}] Analyzing: {email.subject}",
+            "[email %d/%d] Analyzing email.",
+            index,
+            len(emails),
         )
 
         record = records.get(email.id) if repository else None
@@ -89,9 +91,12 @@ async def process_all_emails():
                 repository.record_run_failure(run_id)
             if repository:
                 repository.finish_run(run_id)
-            logger.exception(
-                f"[email {index}/{len(emails)}] Failed after "
-                f"{time.perf_counter() - email_start:.2f}s."
+            logger.error(
+                "[email %d/%d] Failed after %.2fs; error_type=%s.",
+                index,
+                len(emails),
+                time.perf_counter() - email_start,
+                type(exc).__name__,
             )
             raise PipelineError(
                 f"Failed to analyze email '{email.id}': {exc}"
@@ -133,37 +138,22 @@ async def main():
 
     logger.info("Total emails: %s", report.total_emails)
 
-    logger.info("IMPORTANT UPDATES")
-    for item in report.important_updates:
-        logger.info("- %s", item.summary)
-
-    logger.info("ACTION ITEMS")
-    for item in report.action_items:
-        logger.info("- %s", item.task)
-        if item.deadline:
-            logger.info("  Deadline: %s", item.deadline)
-
-    logger.info("DEADLINES")
-    for item in report.deadlines:
-        logger.info("- %s", item.deadline)
-
-    logger.info("UPCOMING EVENTS")
-    for item in report.events:
-        logger.info("- %s", item.event)
-
-    logger.info("PRIORITY EMAILS")
-    for item in report.priority_emails:
-        logger.info(
-            f"- [{item.priority.upper()}] "
-            f"{item.summary}"
-        )
+    logger.info(
+        "Report sections generated: important_updates=%d action_items=%d "
+        "deadlines=%d events=%d priority_emails=%d",
+        len(report.important_updates),
+        len(report.action_items),
+        len(report.deadlines),
+        len(report.events),
+        len(report.priority_emails),
+    )
 
 
 def run_cli() -> int:
     try:
         asyncio.run(main())
     except PipelineError as exc:
-        logger.error("Pipeline failed: %s", exc)
+        logger.error("Pipeline failed; error_type=%s.", type(exc).__name__)
         return 1
     return 0
 

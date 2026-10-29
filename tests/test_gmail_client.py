@@ -1,6 +1,7 @@
 from datetime import timezone
 
 import pytest
+from datetime import datetime, timezone
 from google.auth.exceptions import GoogleAuthError
 from googleapiclient.errors import HttpError
 
@@ -42,15 +43,19 @@ def make_http_error(status):
 
 
 class FakeMessages:
-    def __init__(self, list_request, message_requests):
-        self.list_request = list_request
+    def __init__(self, list_request=None, message_requests=None, list_requests=None):
+        self.list_requests = iter(
+            list_requests if list_requests is not None else [list_request]
+        )
+        self.list_calls = []
         self.message_requests = message_requests
 
-    def list(self, *, userId, q, maxResults):
+    def list(self, *, userId, q, maxResults, pageToken=None):
         assert userId == "me"
-        assert q == "in:anywhere"
-        assert maxResults == 4
-        return self.list_request
+        self.list_calls.append(
+            {"q": q, "maxResults": maxResults, "pageToken": pageToken}
+        )
+        return next(self.list_requests)
 
     def get(self, *, userId, id, format):
         assert userId == "me"
@@ -247,3 +252,104 @@ def test_fetch_emails_maps_gmail_message(monkeypatch):
     assert emails[0].subject == "Project update"
     assert emails[0].body == "Hello"
     assert emails[0].received_at.tzinfo == timezone.utc
+
+
+def test_fetch_emails_paginates_up_to_total_limit(monkeypatch):
+    first_page_ids = [f"email-{index}" for index in range(5)]
+    second_page_ids = ["email-5", "email-6"]
+    message_ids = first_page_ids + second_page_ids
+    messages = FakeMessages(
+        list_requests=[
+            FakeRequest(result={
+                "messages": [{"id": message_id} for message_id in first_page_ids],
+                "nextPageToken": "page-2",
+            }),
+            FakeRequest(result={
+                "messages": [{"id": message_id} for message_id in second_page_ids],
+                "nextPageToken": "page-3",
+            }),
+        ],
+        message_requests={
+            message_id: FakeRequest(result={
+                "id": message_id,
+                "internalDate": "1792050600000",
+                "payload": {"headers": []},
+            })
+            for message_id in message_ids
+        },
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda: FakeService(messages),
+    )
+
+    emails = gmail_client.fetch_emails(max_results=6)
+
+    assert len(emails) == 6
+    assert [call["pageToken"] for call in messages.list_calls] == [None, "page-2"]
+    assert [call["maxResults"] for call in messages.list_calls] == [5, 1]
+    assert all(
+        call["q"] == "in:inbox -in:spam -in:trash"
+        for call in messages.list_calls
+    )
+
+
+def test_fetch_emails_filters_selected_utc_date_across_pages(monkeypatch):
+    selected_date = datetime(2026, 10, 29, tzinfo=timezone.utc).date()
+    outside_ids = [f"outside-{index}" for index in range(5)]
+    matching_id = "matching"
+    outside_timestamp = str(
+        int(datetime(2026, 10, 28, 23, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    )
+    matching_timestamp = str(
+        int(datetime(2026, 10, 29, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    )
+    messages = FakeMessages(
+        list_requests=[
+            FakeRequest(result={
+                "messages": [{"id": message_id} for message_id in outside_ids],
+                "nextPageToken": "page-2",
+            }),
+            FakeRequest(result={"messages": [{"id": matching_id}]}),
+        ],
+        message_requests={
+            **{
+                message_id: FakeRequest(result={
+                    "id": message_id,
+                    "internalDate": outside_timestamp,
+                    "payload": {"headers": []},
+                })
+                for message_id in outside_ids
+            },
+            matching_id: FakeRequest(result={
+                "id": matching_id,
+                "internalDate": matching_timestamp,
+                "payload": {"headers": []},
+            }),
+        },
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda: FakeService(messages),
+    )
+
+    emails = gmail_client.fetch_emails(
+        max_results=1,
+        received_on=selected_date,
+    )
+
+    assert [email.id for email in emails] == [matching_id]
+    assert [call["pageToken"] for call in messages.list_calls] == [None, "page-2"]
+    assert all(
+        "after:2026/10/28" in call["q"]
+        and "before:2026/10/31" in call["q"]
+        for call in messages.list_calls
+    )
+
+
+@pytest.mark.parametrize("max_results", [0, -1, True, 1.5])
+def test_fetch_emails_rejects_invalid_max_results(max_results):
+    with pytest.raises(ValueError, match="positive integer"):
+        gmail_client.fetch_emails(max_results=max_results)

@@ -116,4 +116,5 @@ def test_run_cli_returns_nonzero_and_reports_pipeline_failure(monkeypatch, caplo
     monkeypatch.setattr(run_pipeline.asyncio, "run", fail_to_run)
 
     assert run_pipeline.run_cli() == 1
-    assert "Pipeline failed: Failed to load emails" in caplog.text
+    assert "Pipeline failed; error_type=PipelineError" in caplog.text
+    assert "file missing" not in caplog.text

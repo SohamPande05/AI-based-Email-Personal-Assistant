@@ -55,7 +55,8 @@ def test_run_services_cleans_backend_if_frontend_start_fails(monkeypatch, caplog
 
     assert run.main() == 1
     assert backend.terminated
-    assert "frontend unavailable" in caplog.text
+    assert "error_type=OSError" in caplog.text
+    assert "frontend unavailable" not in caplog.text
 
 
 def test_run_services_stops_other_service_when_one_exits(monkeypatch, caplog):

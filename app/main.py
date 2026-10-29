@@ -5,7 +5,8 @@ import json
 import logging
 import time
 import uuid
-from fastapi import FastAPI, HTTPException
+from datetime import date
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from app.logging_config import configure_logging
 from app.db.repository import (
@@ -63,14 +64,20 @@ def root():
 
 
 @app.get("/daily-report")
-async def daily_report():
-    """Process all emails and return one complete report response."""
+async def daily_report(
+    selected_date: date | None = Query(default=None, alias="date"),
+):
+    """Process source emails for an optional UTC date and return a full report."""
     request_start = time.perf_counter()
     stage = "loading emails"
     try:
         logger.info("[stage] Loading emails...")
         stage_start = time.perf_counter()
-        emails = load_emails()
+        emails = (
+            load_emails(selected_date=selected_date)
+            if selected_date is not None
+            else load_emails()
+        )
         emails, repository, run_id, records = _prepare_persistence(emails)
         logger.info(
             f"[stage] Loaded {len(emails)} emails in "
@@ -82,7 +89,9 @@ async def daily_report():
         for index, email in enumerate(emails, start=1):
             email_start = time.perf_counter()
             logger.info(
-                f"[email {index}/{len(emails)}] Analyzing: {email.subject}",
+                "[email %d/%d] Analyzing email.",
+                index,
+                len(emails),
             )
             record = records.get(email.id) if repository else None
             attempt_id = None
@@ -93,10 +102,9 @@ async def daily_report():
                         analysis = _reuse_analysis(repository, active_run_id, record)
                         analyses.append(analysis)
                         logger.info(
-                            "[email %d/%d] Reused saved analysis for %s.",
+                            "[email %d/%d] Reused saved analysis.",
                             index,
                             len(emails),
-                            email.id,
                         )
                         continue
                     # Claim the checkpoint so another request cannot analyze it too.
@@ -136,9 +144,12 @@ async def daily_report():
                     repository.record_run_failure(_require_run_id(run_id))
                 if repository:
                     repository.finish_run(_require_run_id(run_id))
-                logger.exception(
-                    f"[email {index}/{len(emails)}] Failed after "
-                    f"{time.perf_counter() - email_start:.2f}s."
+                logger.error(
+                    "[email %d/%d] Failed after %.2fs; error_type=%s.",
+                    index,
+                    len(emails),
+                    time.perf_counter() - email_start,
+                    type(exc).__name__,
                 )
                 raise
 
@@ -156,7 +167,11 @@ async def daily_report():
 
     except Exception as exc:
         # Keep implementation details in server logs, not in the HTTP response.
-        logger.exception("Failed while %s. Failed to generate daily report.", stage)
+        logger.error(
+            "Failed while %s. Failed to generate daily report; error_type=%s.",
+            stage,
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=500,
             detail="Daily report could not be generated. Check the server logs.",
@@ -168,7 +183,7 @@ def format_sse(data: dict) -> str:
     return f"data: {json.dumps(data, default=str)}\n\n"
 
 
-async def daily_report_event_stream():
+async def daily_report_event_stream(selected_date: date | None = None):
     """Yield per-email progress/results, then a complete or partial report."""
     analyses = []
     failed_count = 0
@@ -178,7 +193,11 @@ async def daily_report_event_stream():
     try:
         logger.info("[stage] Loading emails...")
         stage_start = time.perf_counter()
-        emails = load_emails()
+        emails = (
+            load_emails(selected_date=selected_date)
+            if selected_date is not None
+            else load_emails()
+        )
         emails, repository, run_id, records = _prepare_persistence(emails)
         total = len(emails)
         logger.info(
@@ -197,7 +216,9 @@ async def daily_report_event_stream():
         for index, email in enumerate(emails, start=1):
             email_start = time.perf_counter()
             logger.info(
-                f"[email {index}/{total}] Analyzing: {email.subject}",
+                "[email %d/%d] Analyzing email.",
+                index,
+                total,
             )
             yield format_sse({
                 "type": "progress",
@@ -214,12 +235,14 @@ async def daily_report_event_stream():
                 try:
                     active_run_id = _require_run_id(run_id)
                     analysis = _reuse_analysis(repository, active_run_id, record)
-                except Exception:
+                except Exception as exc:
                     failed_count += 1
                     repository.record_run_failure(_require_run_id(run_id))
-                    logger.exception(
-                        "Unable to load saved analysis for email %s.",
-                        email.id,
+                    logger.error(
+                        "Unable to load saved analysis for email %d/%d; error_type=%s.",
+                        index,
+                        total,
+                        type(exc).__name__,
                     )
                     yield format_sse({
                         "type": "email_error",
@@ -231,10 +254,9 @@ async def daily_report_event_stream():
                     continue
                 analyses.append(analysis)
                 logger.info(
-                    "[email %d/%d] Reused saved analysis for %s.",
+                    "[email %d/%d] Reused saved analysis.",
                     index,
                     total,
-                    email.id,
                 )
                 yield format_sse({
                     "type": "email_completed",
@@ -253,7 +275,11 @@ async def daily_report_event_stream():
                     # Another active request owns this checkpoint; report it and continue.
                     failed_count += 1
                     repository.record_deferred_email(_require_run_id(run_id))
-                    logger.warning("Email %s is already being processed.", email.id)
+                    logger.warning(
+                        "Email %d/%d was deferred because it is already being processed.",
+                        index,
+                        total,
+                    )
                     yield format_sse({
                         "type": "email_error",
                         "current": index,
@@ -270,10 +296,15 @@ async def daily_report_event_stream():
                             _require_run_id(run_id),
                             record,
                         )
-                    except Exception:
+                    except Exception as exc:
                         failed_count += 1
                         repository.record_run_failure(_require_run_id(run_id))
-                        logger.exception("Unable to load saved analysis for email %s.", email.id)
+                        logger.error(
+                            "Unable to load saved analysis for email %d/%d; error_type=%s.",
+                            index,
+                            total,
+                            type(exc).__name__,
+                        )
                         yield format_sse({
                             "type": "email_error",
                             "current": index,
@@ -340,11 +371,13 @@ async def daily_report_event_stream():
                             attempt_id,
                             exc,
                         )
-                    logger.exception(
-                        f"[email {index}/{total}] Failed after "
-                        f"{time.perf_counter() - email_start:.2f}s."
+                    logger.error(
+                        "[email %d/%d] Failed after %.2fs; error_type=%s.",
+                        index,
+                        total,
+                        time.perf_counter() - email_start,
+                        type(exc).__name__,
                     )
-                    logger.error("Failed to analyze email %s.", email.id)
                     yield format_sse({
                         "type": "email_error",
                         "current": index,
@@ -378,9 +411,13 @@ async def daily_report_event_stream():
             "report": report.model_dump(mode="json"),
         })
 
-    except Exception:
+    except Exception as exc:
         # The stream is already open; return an SSE error event instead of an HTTP error.
-        logger.exception("Failed while %s. Failed to generate daily report stream.", stage)
+        logger.error(
+            "Failed while %s. Failed to generate daily report stream; error_type=%s.",
+            stage,
+            type(exc).__name__,
+        )
         yield format_sse({
             "type": "error",
             "message": "Daily report could not be generated. Check the server logs.",
@@ -388,10 +425,12 @@ async def daily_report_event_stream():
 
 
 @app.get("/daily-report/stream")
-async def stream_daily_report():
+async def stream_daily_report(
+    selected_date: date | None = Query(default=None, alias="date"),
+):
     """Expose the report event generator as an SSE HTTP response."""
     return StreamingResponse(
-        daily_report_event_stream(),
+        daily_report_event_stream(selected_date),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

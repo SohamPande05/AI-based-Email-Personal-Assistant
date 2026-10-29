@@ -2,7 +2,6 @@
 from datetime import datetime
 from app.models.email import Email
 from app.models.analysis import EmailAnalysis, ActionItem
-from app.services.email_processor import load_emails
 
 def test_email_model():
     email = Email(
@@ -36,13 +35,3 @@ def test_analysis_model():
 
     assert analysis.is_important is True
     assert len(analysis.action_items) == 1
-
-
-
-def test_load_emails():
-    emails = load_emails()
-
-    assert len(emails) == 10
-    assert emails[0].id == "email_001"
-    assert emails[0].subject == "Action needed today: revised project report"
-    assert emails[0].received_at.year == 2026

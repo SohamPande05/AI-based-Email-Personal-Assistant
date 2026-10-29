@@ -43,5 +43,5 @@ def configure_logging() -> Path:
         if not framework_logger.propagate and file_handler not in framework_logger.handlers:
             framework_logger.addHandler(file_handler)
 
-    logging.getLogger(__name__).info("Logging to %s", LOG_FILE)
+    logging.getLogger(__name__).info("Application logging configured.")
     return LOG_FILE
