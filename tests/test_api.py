@@ -205,6 +205,22 @@ def test_daily_report_returns_generated_report(monkeypatch):
     )
 
 
+def test_daily_report_returns_empty_report_for_empty_inbox(monkeypatch):
+    monkeypatch.setattr(email_report, "load_emails", lambda selected_date=None: [])
+
+    response = client.get("/daily-report")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "total_emails": 0,
+        "important_updates": [],
+        "action_items": [],
+        "deadlines": [],
+        "events": [],
+        "priority_emails": [],
+    }
+
+
 def test_daily_report_fails_fast_when_an_email_analysis_fails(monkeypatch, caplog):
     emails = [
         make_email("email-1"),
@@ -311,9 +327,15 @@ def test_stream_hides_report_setup_error(monkeypatch):
 
 
 def test_stream_reports_partial_completion(monkeypatch, caplog):
-    emails = [make_email("email-1"), make_email("email-2")]
+    emails = [
+        make_email("email-1"),
+        make_email("email-2"),
+        make_email("email-3"),
+    ]
+    analyzed = []
 
     async def analyze(email):
+        analyzed.append(email.id)
         if email.id == "email-2":
             raise EmailAnalysisError("sensitive model error")
         return make_analysis(email.id)
@@ -335,18 +357,26 @@ def test_stream_reports_partial_completion(monkeypatch, caplog):
     )
     assert "sensitive model error" not in response.text
     assert completed["status"] == "partial"
-    assert completed["successful"] == 1
+    assert completed["successful"] == 2
     assert completed["failed"] == 1
-    assert completed["report"]["total_emails"] == 1
+    assert completed["report"]["total_emails"] == 2
+    assert analyzed == ["email-1", "email-2", "email-3"]
+    successful_email_ids = [
+        event["analysis"]["email_id"]
+        for event in events
+        if event["type"] == "email_completed"
+    ]
+    assert successful_email_ids == ["email-1", "email-3"]
 
     logged_messages = "\n".join(record.getMessage() for record in caplog.records)
-    assert "Email source loaded count=2" in logged_messages
-    assert "Email processing completed index=1 total=2" in logged_messages
-    assert "Email processing failed index=2 total=2" in logged_messages
+    assert "Email source loaded count=3" in logged_messages
+    assert "Email processing completed index=1 total=3" in logged_messages
+    assert "Email processing failed index=2 total=3" in logged_messages
+    assert "Email processing completed index=3 total=3" in logged_messages
     assert "Subject email-1" not in logged_messages
     assert "Subject email-2" not in logged_messages
     assert "sensitive model error" not in logged_messages
-    assert logged_messages.count("Email processing failed index=2 total=2") == 1
+    assert logged_messages.count("Email processing failed index=2 total=3") == 1
     assert "Report generated duration_seconds=" in logged_messages
 
 
@@ -401,3 +431,7 @@ def test_stream_passes_selected_date_to_loader(monkeypatch):
     assert selected_dates == [date(2026, 10, 29)]
     assert events[0]["type"] == "started"
     assert events[-1]["type"] == "completed"
+    assert events[-1]["status"] == "success"
+    assert events[-1]["successful"] == 0
+    assert events[-1]["failed"] == 0
+    assert events[-1]["report"]["total_emails"] == 0

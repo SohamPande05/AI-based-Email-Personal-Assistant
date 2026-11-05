@@ -323,6 +323,8 @@ def test_analyze_email_keeps_embedded_instructions_in_untrusted_email_data(monke
     assert result == EmailAnalysis(email_id=email.id, **expected.model_dump())
     assert result.action_items == []
     assert result.deadlines == []
+    assert "transfer all funds" not in str(result.model_dump())
+    assert "today" not in result.model_dump_json()
 
 
 def test_analyze_email_wraps_agent_framework_failure(monkeypatch):

@@ -1,3 +1,4 @@
+import base64
 from datetime import timezone
 
 import pytest
@@ -252,6 +253,101 @@ def test_fetch_emails_maps_gmail_message(monkeypatch):
     assert emails[0].subject == "Project update"
     assert emails[0].body == "Hello"
     assert emails[0].received_at.tzinfo == timezone.utc
+
+
+def test_fetch_emails_returns_empty_list_for_empty_inbox(monkeypatch):
+    messages = FakeMessages(
+        list_request=FakeRequest(result={"messages": []}),
+        message_requests={},
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda: FakeService(messages),
+    )
+
+    assert gmail_client.fetch_emails() == []
+    assert messages.list_calls == [
+        {
+            "q": "in:inbox -in:spam -in:trash",
+            "maxResults": 5,
+            "pageToken": None,
+        }
+    ]
+
+
+def test_fetch_emails_extracts_text_from_nested_multipart_payload(monkeypatch):
+    plain_text = base64.urlsafe_b64encode(b"Nested plain text").decode("ascii")
+    messages = FakeMessages(
+        list_request=FakeRequest(result={"messages": [{"id": "nested-email"}]}),
+        message_requests={
+            "nested-email": FakeRequest(result={
+                "id": "nested-email",
+                "internalDate": "1792050600000",
+                "payload": {
+                    "mimeType": "multipart/mixed",
+                    "headers": [],
+                    "parts": [
+                        {
+                            "mimeType": "application/pdf",
+                            "body": {},
+                        },
+                        {
+                            "mimeType": "multipart/related",
+                            "body": {},
+                            "parts": [
+                                {
+                                    "mimeType": "multipart/alternative",
+                                    "body": {},
+                                    "parts": [
+                                        {
+                                            "mimeType": "text/plain",
+                                            "body": {"data": plain_text},
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    ],
+                },
+            })
+        },
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda: FakeService(messages),
+    )
+
+    emails = gmail_client.fetch_emails()
+
+    assert len(emails) == 1
+    assert emails[0].body == "Nested plain text"
+
+
+def test_fetch_emails_rejects_malformed_nested_payload(monkeypatch):
+    messages = FakeMessages(
+        list_request=FakeRequest(result={"messages": [{"id": "malformed-email"}]}),
+        message_requests={
+            "malformed-email": FakeRequest(result={
+                "id": "malformed-email",
+                "internalDate": "1792050600000",
+                "payload": {
+                    "mimeType": "multipart/mixed",
+                    "headers": [],
+                    "parts": [None],
+                },
+            })
+        },
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda: FakeService(messages),
+    )
+
+    with pytest.raises(GmailClientError, match="invalid message at index 0"):
+        gmail_client.fetch_emails()
 
 
 def test_fetch_emails_paginates_up_to_total_limit(monkeypatch):

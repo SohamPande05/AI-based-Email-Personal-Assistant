@@ -265,9 +265,16 @@ can no longer be refreshed.
 - Gmail read requests retry transient network errors, HTTP 429 rate limits, and
   HTTP 5xx responses at most twice after the initial request. Authentication
   failures and malformed messages fail immediately with a `GmailClientError`.
-- The regular report endpoint fails if any email analysis fails. The streaming
-  endpoint reports each failure and returns a partial report for successful
-  analyses; each email is processed at most once per request.
+- `GET /daily-report` is fail-fast: if any email analysis fails, it returns
+  HTTP 500 and does not return the analyses completed earlier in that request.
+- `GET /daily-report/stream` continues after an individual email analysis
+  failure, emits an `email_error` event for that email, and finishes with a
+  `completed` event whose `status` is `partial` and whose `successful` and
+  `failed` counts describe the run. Its report contains only successful
+  analyses. Source-loading, persistence, or unexpected workflow failures are
+  request-level errors, not partial reports.
+- Both endpoints return a successful empty report when Gmail returns no
+  messages. Each email is processed at most once per request.
 - Application logs record each analysis failure, successful analysis latency
   and attempt count, Gmail retries, and successful report generation latency.
 - Logs are written to `logs/email_assistant.log` and also shown in the terminal.
@@ -282,18 +289,28 @@ Run the test suite with:
 python -m pytest
 ```
 
-The action-extraction golden set is also available against the configured
-Ollama model. It is skipped during normal test runs; set the opt-in flag after
-starting Ollama and pulling `OLLAMA_MODEL`:
+The opt-in email-analysis quality evaluation uses
+[`tests/fixtures/email_analysis_eval.json`](./tests/fixtures/email_analysis_eval.json)
+as a small golden set. It checks summary evidence, priority, expected action
+items and their deadlines, standalone deadlines and events, and normalized
+dates/times. Exact counts detect extractions beyond the expected set;
+case-specific forbidden terms catch known unsupported actions, dates, and
+events. It includes a quoted prompt-injection case and rejects its injected
+action, deadline, and event as extractions. The evaluation is skipped during
+normal test runs; set the opt-in flag after starting Ollama and pulling
+`OLLAMA_MODEL`:
 
 ```powershell
 $env:RUN_OLLAMA_EVAL = "1"
-python -m pytest tests/test_ollama_action_extraction.py
+python -m pytest tests/test_ollama_action_extraction.py tests/test_ollama_output_quality.py
 ```
 
-The evaluation checks that a report submission with an attachment requirement
-is one action, while an independent budget request and hotel-booking request
-remain separate actions.
+The evaluation uses semantic evidence groups rather than requiring exact
+wording, but it is a small regression set, not a statistical quality score or a
+proof that the model never hallucinates. A failing example identifies the field
+and missing, unexpected, or unsupported extraction for manual review. The
+prompt-injection case tests the configured local model; it does not replace
+security controls or establish resistance to all attacks.
 
 ## Persistent storage and deduplication
 
