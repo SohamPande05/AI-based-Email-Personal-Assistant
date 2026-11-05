@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -19,7 +19,7 @@ from app.db.models import (
     TaskRecord,
     utc_now,
 )
-from app.models.analysis import ActionItem, EmailAnalysis
+from app.models.analysis import ActionItem, DateReference, EmailAnalysis
 from app.models.email import Email
 
 
@@ -29,6 +29,47 @@ STALE_PROCESSING_MINUTES = 10
 
 class EmailAlreadyProcessing(RuntimeError):
     """Raised when another active run already owns an email checkpoint."""
+
+
+class RepositoryConfigurationError(ValueError):
+    """Raised when persistence configuration is invalid."""
+
+
+def _date_references_from_storage(
+    stored: list[dict] | None,
+    legacy_phrases: list[str],
+) -> list[DateReference]:
+    references = (
+        [DateReference.model_validate(item) for item in stored]
+        if stored is not None
+        else []
+    )
+    return [
+        references[index]
+        if index < len(references)
+        else DateReference(
+            original_phrase=phrase,
+            resolution_status="unresolved",
+        )
+        for index, phrase in enumerate(legacy_phrases)
+    ]
+
+
+def _date_reference_payloads(
+    references: list[DateReference],
+    legacy_phrases: list[str],
+) -> list[dict]:
+    return [
+        (
+            references[index].model_dump(mode="json")
+            if index < len(references)
+            else DateReference(
+                original_phrase=phrase,
+                resolution_status="unresolved",
+            ).model_dump(mode="json")
+        )
+        for index, phrase in enumerate(legacy_phrases)
+    ]
 
 
 class EmailRepository:
@@ -58,12 +99,30 @@ class EmailRepository:
                 raise RuntimeError("Unable to create or retrieve the mailbox record.")
 
             cutoff = now - timedelta(minutes=STALE_PROCESSING_MINUTES)
-            # Recover checkpoints left behind if a worker stopped during analysis.
+            # A checkpoint is live only while a running attempt belongs to an active run.
+            active_owner = (
+                select(ProcessingAttemptRecord.id)
+                .join(
+                    ProcessingRunRecord,
+                    ProcessingRunRecord.id == ProcessingAttemptRecord.run_id,
+                )
+                .where(
+                    ProcessingAttemptRecord.email_id == EmailRecord.id,
+                    ProcessingAttemptRecord.status == "running",
+                    ProcessingRunRecord.status == "running",
+                )
+                .exists()
+            )
+            # Recover terminal-run or orphaned checkpoints immediately; keep a recent
+            # checkpoint owned by a live run protected until the stale timeout.
             stale_ids = session.scalars(
                 select(EmailRecord.id).where(
                     EmailRecord.mailbox_id == mailbox.id,
                     EmailRecord.status == "processing",
-                    EmailRecord.processing_started_at < cutoff,
+                    or_(
+                        EmailRecord.processing_started_at < cutoff,
+                        ~active_owner,
+                    ),
                 )
             ).all()
             if stale_ids:
@@ -108,7 +167,10 @@ class EmailRepository:
                         updated_at=now,
                     )
                 )
-                logger.warning("Recovered %d stale email processing checkpoints.", len(stale_ids))
+                logger.warning(
+                    "Recovered %d abandoned email processing checkpoints.",
+                    len(stale_ids),
+                )
                 session.execute(
                     update(ProcessingRunRecord)
                     .where(
@@ -187,11 +249,34 @@ class EmailRepository:
                 is_important=record.is_important,
                 priority=record.priority, # type: ignore
                 action_items=[
-                    ActionItem(task=task.description, deadline=task.deadline)
+                    ActionItem(
+                        task=task.description,
+                        deadline=task.deadline,
+                        structured_deadline=(
+                            DateReference.model_validate(task.structured_deadline)
+                            if task.structured_deadline is not None
+                            else (
+                                DateReference(
+                                    original_phrase=task.deadline,
+                                    resolution_status="unresolved",
+                                )
+                                if task.deadline
+                                else None
+                            )
+                        ),
+                    )
                     for task in record.tasks
                 ],
                 deadlines=record.deadlines,
                 events=record.events,
+                structured_deadlines=_date_references_from_storage(
+                    record.structured_deadlines,
+                    record.deadlines,
+                ),
+                structured_events=_date_references_from_storage(
+                    record.structured_events,
+                    record.events,
+                ),
             )
 
 
@@ -265,6 +350,14 @@ class EmailRepository:
                     priority=analysis.priority,
                     deadlines=list(analysis.deadlines),
                     events=list(analysis.events),
+                    structured_deadlines=_date_reference_payloads(
+                        analysis.structured_deadlines,
+                        analysis.deadlines,
+                    ),
+                    structured_events=_date_reference_payloads(
+                        analysis.structured_events,
+                        analysis.events,
+                    ),
                     created_at=now,
                 )
                 session.add(existing)
@@ -276,6 +369,14 @@ class EmailRepository:
                 existing.priority = analysis.priority
                 existing.deadlines = list(analysis.deadlines)
                 existing.events = list(analysis.events)
+                existing.structured_deadlines = _date_reference_payloads(
+                    analysis.structured_deadlines,
+                    analysis.deadlines,
+                )
+                existing.structured_events = _date_reference_payloads(
+                    analysis.structured_events,
+                    analysis.events,
+                )
                 existing.created_at = now
             # Replace tasks to keep them in sync with the latest analysis.
             existing.tasks.clear()
@@ -284,6 +385,18 @@ class EmailRepository:
                     position=position,
                     description=item.task,
                     deadline=item.deadline,
+                    structured_deadline=(
+                        item.structured_deadline.model_dump(mode="json")
+                        if item.structured_deadline is not None
+                        else (
+                            DateReference(
+                                original_phrase=item.deadline,
+                                resolution_status="unresolved",
+                            ).model_dump(mode="json")
+                            if item.deadline
+                            else None
+                        )
+                    ),
                     status="open",
                 )
                 for position, item in enumerate(analysis.action_items)
@@ -330,8 +443,53 @@ class EmailRepository:
             run = session.get(ProcessingRunRecord, run_id)
             if run is None:
                 raise RuntimeError("Processing run disappeared before it was finished.")
-            # A run is partial if any email failed or was deferred.
-            run.status = "partial" if run.emails_failed else "completed"
+            unfinished_ids = session.scalars(
+                select(EmailRecord.id)
+                .join(
+                    ProcessingAttemptRecord,
+                    ProcessingAttemptRecord.email_id == EmailRecord.id,
+                )
+                .where(
+                    ProcessingAttemptRecord.run_id == run_id,
+                    ProcessingAttemptRecord.status == "running",
+                    EmailRecord.status == "processing",
+                )
+            ).all()
+            if unfinished_ids:
+                session.execute(
+                    update(ProcessingAttemptRecord)
+                    .where(
+                        ProcessingAttemptRecord.run_id == run_id,
+                        ProcessingAttemptRecord.status == "running",
+                    )
+                    .values(
+                        status="interrupted",
+                        error_type="InterruptedProcessing",
+                        finished_at=now,
+                    )
+                )
+                session.execute(
+                    update(EmailRecord)
+                    .where(
+                        EmailRecord.id.in_(unfinished_ids),
+                        EmailRecord.status == "processing",
+                    )
+                    .values(
+                        status="pending",
+                        processing_started_at=None,
+                        updated_at=now,
+                    )
+                )
+
+            # A run with unfinished attempts was interrupted; otherwise reflect its
+            # recorded per-email failures or successful completion.
+            run.status = (
+                "interrupted"
+                if unfinished_ids
+                else "partial"
+                if run.emails_failed
+                else "completed"
+            )
             run.finished_at = now
 
     def record_cached_success(self, run_id: uuid.UUID) -> None:
@@ -362,7 +520,7 @@ def create_repository_from_env() -> EmailRepository:
 
     mailbox_key = os.getenv("MAILBOX_KEY", "default")
     if not mailbox_key.strip():
-        raise ValueError("MAILBOX_KEY must not be empty.")
+        raise RepositoryConfigurationError("MAILBOX_KEY must not be empty.")
     # Load database session configuration only when creating this repository.
     return EmailRepository(get_session_factory())
 

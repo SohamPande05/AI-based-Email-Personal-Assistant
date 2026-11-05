@@ -1,0 +1,434 @@
+"""Application workflow for loading, analyzing, and reporting on email."""
+
+import asyncio
+import logging
+import time
+import uuid
+from collections.abc import AsyncGenerator
+from dataclasses import dataclass
+from datetime import date
+
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.db.models import EmailRecord
+from app.db.repository import (
+    EmailAlreadyProcessing,
+    EmailRepository,
+    RepositoryConfigurationError,
+    create_repository_from_env,
+    mailbox_key_from_env,
+)
+from app.models.analysis import DailyReport, EmailAnalysis
+from app.models.email import Email
+from app.services.ai_agent import (
+    EmailAnalysisError,
+    EmailAnalysisRuntime,
+    analyze_email,
+)
+from app.services.email_processor import EmailLoadError, load_emails
+from app.services.gmail_client import GmailClientError
+from app.services.report_generator import generate_daily_report
+
+
+logger = logging.getLogger(__name__)
+HEARTBEAT_INTERVAL_SECONDS = 10
+
+
+@dataclass(frozen=True)
+class WorkflowStarted:
+    total: int
+
+
+@dataclass(frozen=True)
+class EmailStarted:
+    email: Email
+    index: int
+    total: int
+
+
+@dataclass(frozen=True)
+class WorkflowHeartbeat:
+    index: int
+    total: int
+
+
+@dataclass(frozen=True)
+class EmailSucceeded:
+    email: Email
+    index: int
+    total: int
+    analysis: EmailAnalysis
+    reused: bool = False
+
+
+@dataclass(frozen=True)
+class EmailFailed:
+    email: Email
+    index: int
+    total: int
+    error: Exception
+    deferred: bool = False
+
+
+@dataclass(frozen=True)
+class WorkflowCompleted:
+    report: DailyReport
+    successful: int
+    failed: int
+
+
+WorkflowEvent = (
+    WorkflowStarted
+    | EmailStarted
+    | WorkflowHeartbeat
+    | EmailSucceeded
+    | EmailFailed
+    | WorkflowCompleted
+)
+
+
+class ReportWorkflowError(RuntimeError):
+    """Raised when a fail-fast report workflow cannot complete."""
+
+    def __init__(self, message: str, *, stage: str):
+        super().__init__(message)
+        self.stage = stage
+
+
+class SavedAnalysisError(RuntimeError):
+    """Raised when a processed checkpoint has no valid saved analysis."""
+
+
+class FailureRecordingError(RuntimeError):
+    """Raised when persisting a failure also fails."""
+
+    def __init__(
+        self,
+        primary_error: Exception,
+        *recording_errors: Exception,
+    ) -> None:
+        super().__init__("The processing failure could not be recorded.")
+        self.primary_error = primary_error
+        self.recording_errors = recording_errors
+
+
+class RunFinalizationError(RuntimeError):
+    """Raised when the processing run could not be finalized."""
+
+
+def error_type_summary(error: BaseException) -> str:
+    """Return sanitized error categories, retaining paired persistence failures."""
+    if isinstance(error, FailureRecordingError):
+        return (
+            f"primary={type(error.primary_error).__name__},"
+            "failure_recording="
+            + ",".join(type(item).__name__ for item in error.recording_errors)
+        )
+    return type(error).__name__
+
+
+@dataclass
+class _RunContext:
+    emails: list[Email]
+    repository: EmailRepository | None
+    run_id: uuid.UUID | None
+    records: dict[str, EmailRecord]
+
+
+@dataclass(frozen=True)
+class _EmailOutcome:
+    analysis: EmailAnalysis | None = None
+    error: Exception | None = None
+    reused: bool = False
+    deferred: bool = False
+
+
+def _require_run_id(run_id: uuid.UUID | None) -> uuid.UUID:
+    if run_id is None:
+        raise RuntimeError("Persistent email processing requires a run ID.")
+    return run_id
+
+
+def _prepare_run(selected_date: date | None) -> _RunContext:
+    emails = load_emails(selected_date=selected_date)
+    repository = create_repository_from_env()
+    if repository is None:
+        return _RunContext(emails, None, None, {})
+
+    # Collapse duplicate Gmail IDs before creating checkpoints for this run.
+    emails = list({email.id: email for email in emails}.values())
+    run_id, records = repository.start_run(mailbox_key_from_env(), emails)
+    return _RunContext(emails, repository, run_id, records)
+
+
+def _reuse_analysis(
+    repository: EmailRepository,
+    run_id: uuid.UUID,
+    record: EmailRecord,
+) -> EmailAnalysis:
+    analysis = repository.get_analysis(record.id)
+    if analysis is None:
+        raise SavedAnalysisError("Processed email checkpoint has no saved analysis.")
+    repository.record_cached_success(run_id)
+    return analysis
+
+
+def _record_failure(
+    context: _RunContext,
+    record: EmailRecord,
+    attempt_id: uuid.UUID | None,
+    primary_error: Exception,
+) -> None:
+    repository = context.repository
+    if repository is None:
+        return
+    run_id = _require_run_id(context.run_id)
+    try:
+        # Record both the per-email attempt and run outcome when possible.
+        if attempt_id is not None:
+            repository.mark_failed(run_id, record.id, attempt_id, primary_error)
+        else:
+            repository.record_run_failure(run_id)
+    except Exception as recording_error:
+        if attempt_id is not None:
+            try:
+                # Preserve run-level failure status if attempt recording failed.
+                repository.record_run_failure(run_id)
+            except Exception as run_recording_error:
+                raise FailureRecordingError(
+                    primary_error,
+                    recording_error,
+                    run_recording_error,
+                ) from primary_error
+        raise FailureRecordingError(primary_error, recording_error) from primary_error
+
+
+async def _process_email(
+    email: Email,
+    context: _RunContext,
+    analysis_runtime: EmailAnalysisRuntime | None,
+) -> _EmailOutcome:
+    repository = context.repository
+    record = context.records.get(email.id) if repository else None
+    attempt_id = None
+
+    if repository is None or record is None:
+        try:
+            return _EmailOutcome(
+                analysis=await _analyze_email(email, analysis_runtime)
+            )
+        except EmailAnalysisError as exc:
+            return _EmailOutcome(error=exc)
+
+    run_id = _require_run_id(context.run_id)
+    try:
+        if record.status == "processed":
+            return _EmailOutcome(
+                analysis=_reuse_analysis(repository, run_id, record),
+                reused=True,
+            )
+
+        # Claiming prevents concurrent requests from analyzing the same email twice.
+        attempt_id = repository.mark_processing(run_id, record.id)
+        if attempt_id is None:
+            return _EmailOutcome(
+                analysis=_reuse_analysis(repository, run_id, record),
+                reused=True,
+            )
+
+        analysis = await _analyze_email(email, analysis_runtime)
+        repository.mark_processed(run_id, record.id, attempt_id, analysis)
+        return _EmailOutcome(analysis=analysis)
+    except EmailAlreadyProcessing as exc:
+        try:
+            repository.record_deferred_email(run_id)
+        except Exception as recording_error:
+            try:
+                repository.record_run_failure(run_id)
+            except Exception as run_recording_error:
+                raise FailureRecordingError(
+                    exc,
+                    recording_error,
+                    run_recording_error,
+                ) from exc
+            raise FailureRecordingError(exc, recording_error) from exc
+        return _EmailOutcome(error=exc, deferred=True)
+    except (EmailAnalysisError, SavedAnalysisError) as exc:
+        _record_failure(context, record, attempt_id, exc)
+        return _EmailOutcome(error=exc)
+    except Exception as exc:
+        _record_failure(context, record, attempt_id, exc)
+        raise
+
+
+async def _analyze_email(
+    email: Email,
+    analysis_runtime: EmailAnalysisRuntime | None,
+) -> EmailAnalysis:
+    if analysis_runtime is None:
+        return await analyze_email(email)
+    return await analyze_email(email, runtime=analysis_runtime)
+
+
+async def _iter_report_events(
+    selected_date: date | None,
+    analysis_runtime: EmailAnalysisRuntime | None,
+) -> AsyncGenerator[WorkflowEvent, None]:
+    request_start = time.perf_counter()
+    load_start = time.perf_counter()
+    try:
+        context = _prepare_run(selected_date)
+    except (
+        EmailLoadError,
+        GmailClientError,
+        RepositoryConfigurationError,
+        SQLAlchemyError,
+    ) as exc:
+        raise ReportWorkflowError(
+            "Email source could not be loaded.",
+            stage="loading emails",
+        ) from exc
+
+    logger.info(
+        "Email source loaded count=%d duration_seconds=%.3f",
+        len(context.emails),
+        time.perf_counter() - load_start,
+    )
+
+    analyses: list[EmailAnalysis] = []
+    failed_count = 0
+    workflow_error: BaseException | None = None
+    try:
+        # Typed events let API callers choose their own progress representation.
+        yield WorkflowStarted(total=len(context.emails))
+
+        for index, email in enumerate(context.emails, start=1):
+            email_start = time.perf_counter()
+            yield EmailStarted(email=email, index=index, total=len(context.emails))
+            task = asyncio.create_task(
+                _process_email(email, context, analysis_runtime)
+            )
+            try:
+                # Periodic heartbeat events keep long-running SSE connections alive.
+                while not task.done():
+                    done, _ = await asyncio.wait(
+                        {task},
+                        timeout=HEARTBEAT_INTERVAL_SECONDS,
+                    )
+                    if not done:
+                        yield WorkflowHeartbeat(
+                            index=index,
+                            total=len(context.emails),
+                        )
+                outcome = task.result()
+            finally:
+                if not task.done():
+                    task.cancel()
+                # Await cancellation so the per-email task cannot outlive this run.
+                await asyncio.gather(task, return_exceptions=True)
+
+            if outcome.error is not None:
+                failed_count += 1
+                yield EmailFailed(
+                    email=email,
+                    index=index,
+                    total=len(context.emails),
+                    error=outcome.error,
+                    deferred=outcome.deferred,
+                )
+                continue
+
+            if outcome.analysis is None:
+                raise RuntimeError("Email workflow produced no result.")
+            analyses.append(outcome.analysis)
+            logger.info(
+                "Email processing completed index=%d total=%d duration_seconds=%.3f "
+                "reused=%s",
+                index,
+                len(context.emails),
+                time.perf_counter() - email_start,
+                outcome.reused,
+            )
+            yield EmailSucceeded(
+                email=email,
+                index=index,
+                total=len(context.emails),
+                analysis=outcome.analysis,
+                reused=outcome.reused,
+            )
+    except BaseException as exc:
+        workflow_error = exc
+        raise
+    finally:
+        if context.repository is not None:
+            try:
+                # Finalize persistence even if iteration or a consumer was interrupted.
+                context.repository.finish_run(_require_run_id(context.run_id))
+            except Exception as finalization_error:
+                if workflow_error is None:
+                    raise RunFinalizationError(
+                        "The processing run could not be finalized."
+                    ) from finalization_error
+                logger.error(
+                    "Run finalization also failed while handling another error; "
+                    "primary_error_type=%s finalization_error_type=%s.",
+                    type(workflow_error).__name__,
+                    type(finalization_error).__name__,
+                )
+
+    report_start = time.perf_counter()
+    report = generate_daily_report(analyses)
+    logger.info(
+        "Report generated duration_seconds=%.3f request_duration_seconds=%.3f",
+        time.perf_counter() - report_start,
+        time.perf_counter() - request_start,
+    )
+    yield WorkflowCompleted(
+        report=report,
+        successful=len(analyses),
+        failed=failed_count,
+    )
+
+
+async def generate_report(
+    selected_date: date | None = None,
+    *,
+    analysis_runtime: EmailAnalysisRuntime | None = None,
+) -> DailyReport:
+    """Generate a fail-fast report for API and CLI callers."""
+    events = _iter_report_events(selected_date, analysis_runtime)
+    try:
+        async for event in events:
+            if isinstance(event, EmailFailed):
+                # JSON API and CLI treat any email failure as a failed report.
+                raise ReportWorkflowError(
+                    "An email could not be processed.",
+                    stage="analyzing emails",
+                ) from event.error
+            if isinstance(event, WorkflowCompleted):
+                return event.report
+    except ReportWorkflowError:
+        raise
+    except (SQLAlchemyError, RunFinalizationError) as exc:
+        raise ReportWorkflowError(
+            "The report workflow could not access or finalize persistence.",
+            stage="persisting report processing",
+        ) from exc
+    finally:
+        await events.aclose()
+
+    raise ReportWorkflowError(
+        "The report workflow ended without a report.",
+        stage="generating report",
+    )
+
+
+async def stream_report_events(
+    selected_date: date | None = None,
+    *,
+    analysis_runtime: EmailAnalysisRuntime | None = None,
+) -> AsyncGenerator[WorkflowEvent, None]:
+    """Yield typed progress and per-email results for streaming API callers."""
+    # Streaming callers receive failures as events and may return partial reports.
+    async for event in _iter_report_events(selected_date, analysis_runtime):
+        yield event

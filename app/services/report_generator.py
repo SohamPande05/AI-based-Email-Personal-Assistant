@@ -4,6 +4,7 @@ import time
 
 from app.models.analysis import (
     DailyReport,
+    DateReference,
     EmailAnalysis,
     ImportantUpdate,
     PriorityEmail,
@@ -13,6 +14,19 @@ from app.models.analysis import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _date_details(
+    phrase: str,
+    references: list[DateReference],
+    index: int,
+) -> DateReference:
+    if index < len(references):
+        return references[index]
+    return DateReference(
+        original_phrase=phrase,
+        resolution_status="unresolved",
+    )
 
 
 def generate_daily_report(
@@ -44,24 +58,45 @@ def generate_daily_report(
                     email_id=analysis.email_id,
                     task=item.task,
                     deadline=item.deadline,
+                    structured_deadline=(
+                        item.structured_deadline
+                        or (
+                            DateReference(
+                                original_phrase=item.deadline,
+                                resolution_status="unresolved",
+                            )
+                            if item.deadline
+                            else None
+                        )
+                    ),
                 )
             )
 
         # Deadlines
-        for deadline in analysis.deadlines:
+        for index, deadline in enumerate(analysis.deadlines):
             deadlines.append(
                 ReportDeadline(
                     email_id=analysis.email_id,
                     deadline=deadline,
+                    date_details=_date_details(
+                        deadline,
+                        analysis.structured_deadlines,
+                        index,
+                    ),
                 )
             )
 
         # Events
-        for event in analysis.events:
+        for index, event in enumerate(analysis.events):
             events.append(
                 ReportEvent(
                     email_id=analysis.email_id,
                     event=event,
+                    date_details=_date_details(
+                        event,
+                        analysis.structured_events,
+                        index,
+                    ),
                 )
             )
 

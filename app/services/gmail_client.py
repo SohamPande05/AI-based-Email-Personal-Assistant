@@ -1,3 +1,5 @@
+'''handles Gmail authorization, message retrieval, and conversion of Gmail messages into the app’s Email model'''
+
 import base64
 import binascii
 import logging
@@ -24,14 +26,16 @@ CREDENTIALS_FILE = PROJECT_ROOT / "credentials.json"
 TOKEN_FILE = PROJECT_ROOT / "token.json"
 
 SCOPES = [
-    "https://www.googleapis.com/auth/gmail.readonly"
+    "https://www.googleapis.com/auth/gmail.readonly" 
 ]
 
 logger = logging.getLogger(__name__)
 MAX_REQUEST_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 0.5
+# Search the Inbox only; exclude messages in spam and trash.
 DEFAULT_GMAIL_QUERY = "in:inbox -in:spam -in:trash"
 DEFAULT_MAX_RESULTS = 10
+# Messages requested per Gmail API call; max_results caps the full retrieval.
 GMAIL_PAGE_SIZE = 5
 
 
@@ -40,6 +44,7 @@ class GmailClientError(RuntimeError):
 
 
 def _execute_request(request, action: str) -> dict:
+    # Retry only transient network failures and Gmail rate-limit/server errors.
     response = None
     for attempt in range(1, MAX_REQUEST_ATTEMPTS + 1):
         try:
@@ -85,6 +90,7 @@ def _execute_request(request, action: str) -> dict:
 def get_gmail_service():
     creds = None
 
+    # Reuse a saved authorization when available; refresh it if it has expired.
     if TOKEN_FILE.exists():
         try:
             creds = Credentials.from_authorized_user_file(
@@ -123,6 +129,7 @@ def get_gmail_service():
                 "complete the browser sign-in."
             ) from exc
 
+    # Persist refreshed or newly authorized credentials for the next run.
     try:
         TOKEN_FILE.write_text(
             creds.to_json(),
@@ -170,11 +177,11 @@ def extract_body(payload: dict) -> str:
         raise ValueError("Gmail message body must be an object.")
     body_data = body.get("data")
 
-    # Plain text email
+    # Prefer readable plain text when the message contains it.
     if mime_type == "text/plain" and body_data:
         return decode_body(body_data)
 
-    # Multipart email
+    # Multipart messages may nest the text body in child parts.
     parts = payload.get("parts", [])
     if not isinstance(parts, list):
         raise ValueError("Gmail message parts must be an array.")
@@ -185,7 +192,7 @@ def extract_body(payload: dict) -> str:
         if text:
             return text
 
-    # HTML email
+    # Fall back to stripped text when the message is HTML-only.
     if mime_type == "text/html" and body_data:
         html = decode_body(body_data)
 
@@ -224,6 +231,7 @@ def _email_from_message(message: dict, index: int) -> Email:
                 raise ValueError("Gmail message header is missing its name or value.")
             headers[name.lower()] = value
 
+        # Gmail internalDate is milliseconds since epoch; store it as UTC.
         timestamp_ms = int(message["internalDate"])
         received_at = datetime.fromtimestamp(
             timestamp_ms / 1000,
@@ -267,10 +275,12 @@ def fetch_emails(
 
     service = get_gmail_service()
     emails = []
+    # Gmail returns a continuation token when more results are available.
     page_token = None
     message_index = 0
     search_query = query
     if received_on is not None:
+        # Search broadly around the UTC day, then filter exact timestamps below.
         search_start = received_on - timedelta(days=1)
         search_end = received_on + timedelta(days=2)
         search_query = (
@@ -283,6 +293,7 @@ def fetch_emails(
         list_params = {
             "userId": "me",
             "q": search_query,
+            # Date searches fetch full pages because some results may be filtered out.
             "maxResults": (
                 GMAIL_PAGE_SIZE
                 if received_on is not None
@@ -290,6 +301,7 @@ def fetch_emails(
             ),
         }
         if page_token is not None:
+            # Continue from Gmail's previous page until enough matches are found.
             list_params["pageToken"] = page_token
 
         response = _execute_request(
@@ -330,6 +342,7 @@ def fetch_emails(
                 if len(emails) == max_results:
                     break
 
+        # Stop at the total limit or when Gmail has no further page.
         page_token = response.get("nextPageToken")
         if not page_token:
             break

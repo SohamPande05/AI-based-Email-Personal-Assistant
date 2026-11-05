@@ -1,16 +1,21 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import sessionmaker
 
 from app import run_pipeline
 from app.db.base import Base
+from app.db.models import ProcessingRunRecord
 from app.db.repository import EmailRepository
 from app.models.analysis import EmailAnalysis
 from app.models.email import Email
+from app.services.ai_agent import EmailAnalysisError
+from app.services.email_processor import EmailLoadError
+from app.workflows import email_report
 
 
 @pytest.fixture(autouse=True)
@@ -24,8 +29,8 @@ def isolated_sqlite_repository(monkeypatch):
     repository = EmailRepository(
         sessionmaker(bind=engine, expire_on_commit=False)
     )
-    monkeypatch.setattr(run_pipeline, "create_repository_from_env", lambda: repository)
-    monkeypatch.setattr(run_pipeline, "mailbox_key_from_env", lambda: "test-mailbox")
+    monkeypatch.setattr(email_report, "create_repository_from_env", lambda: repository)
+    monkeypatch.setattr(email_report, "mailbox_key_from_env", lambda: "test-mailbox")
     yield
     engine.dispose()
 
@@ -41,14 +46,14 @@ def make_email() -> Email:
 
 
 def test_process_all_emails_reports_load_failure(monkeypatch):
-    failure = OSError("data file missing")
+    failure = EmailLoadError("Gmail retrieval failed.")
 
-    def fail_to_load():
+    def fail_to_load(selected_date=None):
         raise failure
 
-    monkeypatch.setattr(run_pipeline, "load_emails", fail_to_load)
+    monkeypatch.setattr(email_report, "load_emails", fail_to_load)
 
-    with pytest.raises(run_pipeline.PipelineError, match="Failed to load emails") as exc_info:
+    with pytest.raises(run_pipeline.PipelineError, match="Failed during loading emails") as exc_info:
         asyncio.run(run_pipeline.process_all_emails())
 
     assert exc_info.value.__cause__ is failure
@@ -56,22 +61,51 @@ def test_process_all_emails_reports_load_failure(monkeypatch):
 
 def test_process_all_emails_reports_analysis_failure(monkeypatch):
     email = make_email()
-    failure = RuntimeError("model unavailable")
-    monkeypatch.setattr(run_pipeline, "load_emails", lambda: [email])
+    failure = EmailAnalysisError("model unavailable")
+    monkeypatch.setattr(email_report, "load_emails", lambda selected_date=None: [email])
 
     async def fail_to_analyze(email):
         assert email.id == "email-1"
         raise failure
 
-    monkeypatch.setattr(run_pipeline, "analyze_email", fail_to_analyze)
+    monkeypatch.setattr(email_report, "analyze_email", fail_to_analyze)
 
     with pytest.raises(
         run_pipeline.PipelineError,
-        match="Failed to analyze email 'email-1'",
+        match="Failed during analyzing emails",
     ) as exc_info:
         asyncio.run(run_pipeline.process_all_emails())
 
     assert exc_info.value.__cause__ is failure
+
+
+def test_process_all_emails_reuses_persisted_analysis(monkeypatch):
+    email = make_email()
+    calls = []
+    analysis = EmailAnalysis(
+        email_id=email.id,
+        summary="A test analysis.",
+        category="work",
+        is_important=False,
+        priority="low",
+    )
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None: [email],
+    )
+
+    async def analyze(source_email):
+        calls.append(source_email.id)
+        return analysis
+
+    monkeypatch.setattr(email_report, "analyze_email", analyze)
+
+    first_report = asyncio.run(run_pipeline.process_all_emails())
+    second_report = asyncio.run(run_pipeline.process_all_emails())
+
+    assert first_report == second_report
+    assert calls == ["email-1"]
 
 
 def test_process_all_emails_reports_report_generation_failure(monkeypatch):
@@ -84,7 +118,7 @@ def test_process_all_emails_reports_report_generation_failure(monkeypatch):
         priority="low",
     )
     failure = ValueError("invalid report data")
-    monkeypatch.setattr(run_pipeline, "load_emails", lambda: [email])
+    monkeypatch.setattr(email_report, "load_emails", lambda selected_date=None: [email])
 
     async def analyze(email):
         assert email.id == "email-1"
@@ -94,16 +128,84 @@ def test_process_all_emails_reports_report_generation_failure(monkeypatch):
         assert analyses == [analysis]
         raise failure
 
-    monkeypatch.setattr(run_pipeline, "analyze_email", analyze)
-    monkeypatch.setattr(run_pipeline, "generate_daily_report", fail_to_generate)
+    monkeypatch.setattr(email_report, "analyze_email", analyze)
+    monkeypatch.setattr(email_report, "generate_daily_report", fail_to_generate)
 
-    with pytest.raises(
-        run_pipeline.PipelineError,
-        match="Failed to generate the daily report",
-    ) as exc_info:
+    with pytest.raises(ValueError, match="invalid report data") as exc_info:
         asyncio.run(run_pipeline.process_all_emails())
 
-    assert exc_info.value.__cause__ is failure
+    assert exc_info.value is failure
+
+
+def test_process_all_emails_preserves_original_if_failure_recording_fails(
+    monkeypatch,
+):
+    email = make_email()
+    analysis_failure = EmailAnalysisError("model unavailable")
+    recording_failure = OSError("database unavailable")
+    repository = email_report.create_repository_from_env()
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None: [email],
+    )
+    monkeypatch.setattr(
+        email_report,
+        "analyze_email",
+        lambda source_email: _raise_async(analysis_failure),
+    )
+
+    def fail_to_mark_failed(*args, **kwargs):
+        raise recording_failure
+
+    monkeypatch.setattr(repository, "mark_failed", fail_to_mark_failed)
+
+    with pytest.raises(email_report.FailureRecordingError) as exc_info:
+        asyncio.run(run_pipeline.process_all_emails())
+
+    assert exc_info.value.primary_error is analysis_failure
+    assert exc_info.value.recording_errors == (recording_failure,)
+    assert exc_info.value.__cause__ is analysis_failure
+    assert email_report.error_type_summary(exc_info.value) == (
+        "primary=EmailAnalysisError,failure_recording=OSError"
+    )
+    with repository.session_factory() as session:
+        run = session.scalar(
+            select(ProcessingRunRecord).order_by(ProcessingRunRecord.started_at.desc())
+        )
+        assert run.status == "interrupted"
+        assert run.emails_failed == 1
+
+
+def test_run_finalization_failure_does_not_replace_analysis_failure(monkeypatch):
+    email = make_email()
+    analysis_failure = EmailAnalysisError("model unavailable")
+    finalization_failure = OSError("database unavailable")
+    repository = email_report.create_repository_from_env()
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None: [email],
+    )
+    monkeypatch.setattr(
+        email_report,
+        "analyze_email",
+        lambda source_email: _raise_async(analysis_failure),
+    )
+
+    def fail_to_finish(run_id):
+        raise finalization_failure
+
+    monkeypatch.setattr(repository, "finish_run", fail_to_finish)
+
+    with pytest.raises(email_report.ReportWorkflowError) as exc_info:
+        asyncio.run(email_report.generate_report())
+
+    assert exc_info.value.__cause__ is analysis_failure
+
+
+async def _raise_async(error: Exception):
+    raise error
 
 
 def test_run_cli_returns_nonzero_and_reports_pipeline_failure(monkeypatch, caplog):
@@ -118,3 +220,42 @@ def test_run_cli_returns_nonzero_and_reports_pipeline_failure(monkeypatch, caplo
     assert run_pipeline.run_cli() == 1
     assert "Pipeline failed; error_type=PipelineError" in caplog.text
     assert "file missing" not in caplog.text
+
+
+def test_cli_lifecycle_passes_one_runtime_to_pipeline(monkeypatch):
+    lifecycle = []
+    runtime = object()
+    observed_runtimes = []
+
+    @asynccontextmanager
+    async def fake_open_runtime():
+        lifecycle.append("created")
+        try:
+            yield runtime
+        finally:
+            lifecycle.append("closed")
+
+    async def fake_main(analysis_runtime=None):
+        observed_runtimes.append(analysis_runtime)
+
+    monkeypatch.setattr(run_pipeline, "open_email_analysis_runtime", fake_open_runtime)
+    monkeypatch.setattr(run_pipeline, "main", fake_main)
+
+    asyncio.run(run_pipeline.run_pipeline())
+
+    assert observed_runtimes == [runtime]
+    assert lifecycle == ["created", "closed"]
+
+
+def test_run_cli_handles_unexpected_error_without_logging_details(monkeypatch, caplog):
+    failure = RuntimeError("sensitive internal details")
+
+    def fail_to_run(coroutine):
+        coroutine.close()
+        raise failure
+
+    monkeypatch.setattr(run_pipeline.asyncio, "run", fail_to_run)
+
+    assert run_pipeline.run_cli() == 1
+    assert "Unexpected pipeline failure; error_type=RuntimeError" in caplog.text
+    assert "sensitive internal details" not in caplog.text

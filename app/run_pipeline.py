@@ -1,143 +1,47 @@
-''' Runs the complete email analysis pipeline and generates the daily report.'''
+"""CLI entry point for the shared email report workflow."""
 
 import asyncio
 import logging
-import time
+
 from app.logging_config import configure_logging
-from app.db.repository import (
-    EmailAlreadyProcessing,
-    create_repository_from_env,
-    mailbox_key_from_env,
+from app.models.analysis import DailyReport
+from app.services.ai_agent import (
+    EmailAnalysisRuntime,
+    open_email_analysis_runtime,
 )
-from app.services.email_processor import load_emails
-from app.services.ai_agent import analyze_email
-from app.services.report_generator import generate_daily_report
+from app.workflows import email_report
+from app.workflows.email_report import ReportWorkflowError, generate_report
+
 
 configure_logging()
 logger = logging.getLogger(__name__)
 
 
 class PipelineError(RuntimeError):
-    """Raised when an email-processing pipeline stage fails."""
+    """Raised when the CLI report workflow fails."""
 
-# Loads all the emails
-async def process_all_emails():
-    request_start = time.perf_counter()
 
+async def process_all_emails(
+    analysis_runtime: EmailAnalysisRuntime | None = None,
+) -> DailyReport:
+    """Run the same fail-fast application workflow used by the JSON API."""
     try:
-        logger.info("[stage] Loading emails...")
-        stage_start = time.perf_counter()
-        emails = load_emails()
-        repository = create_repository_from_env()
-        if repository:
-            emails = list({email.id: email for email in emails}.values())
-            run_id, records = repository.start_run(mailbox_key_from_env(), emails)
-        else:
-            run_id, records = None, {}
-    except Exception as exc:
-        raise PipelineError(f"Failed to load emails: {exc}") from exc
-
-    logger.info(
-        f"[stage] Loaded {len(emails)} emails in "
-        f"{time.perf_counter() - stage_start:.2f}s."
-    )
-
-    analyses = []
-
-    # 2. Analyze every email
-    for index, email in enumerate(emails, start=1):
-        email_start = time.perf_counter()
-        logger.info(
-            "[email %d/%d] Analyzing email.",
-            index,
-            len(emails),
-        )
-
-        record = records.get(email.id) if repository else None
-        attempt_id = None
-        try:
-            if repository and record and record.status == "processed":
-                analysis = repository.get_analysis(record.id)
-                if analysis is None:
-                    raise RuntimeError(
-                        f"Email '{email.id}' is marked processed but has no saved analysis."
-                    )
-                repository.record_cached_success(run_id)
-            elif repository and record:
-                attempt_id = repository.mark_processing(run_id, record.id)
-                if attempt_id is None:
-                    analysis = repository.get_analysis(record.id)
-                    if analysis is None:
-                        raise RuntimeError(
-                            f"Email '{email.id}' is marked processed but has no saved analysis."
-                        )
-                    repository.record_cached_success(run_id)
-                else:
-                    analysis = await analyze_email(email)
-                    repository.mark_processed(
-                        run_id,
-                        record.id,
-                        attempt_id,
-                        analysis,
-                    )
-            else:
-                analysis = await analyze_email(email)
-        except Exception as exc:
-            if repository and record and attempt_id:
-                repository.mark_failed(run_id, record.id, attempt_id, exc)
-            elif repository and isinstance(exc, EmailAlreadyProcessing):
-                repository.record_deferred_email(run_id)
-            elif repository:
-                repository.record_run_failure(run_id)
-            if repository:
-                repository.finish_run(run_id)
-            logger.error(
-                "[email %d/%d] Failed after %.2fs; error_type=%s.",
-                index,
-                len(emails),
-                time.perf_counter() - email_start,
-                type(exc).__name__,
-            )
-            raise PipelineError(
-                f"Failed to analyze email '{email.id}': {exc}"
-            ) from exc
-
-        analyses.append(analysis)
-
-        logger.info(
-            f"[email {index}/{len(emails)}] Completed in "
-            f"{time.perf_counter() - email_start:.2f}s "
-            f"(priority={analysis.priority}, important={analysis.is_important})."
-        )
-
-    if repository:
-        repository.finish_run(run_id)
-
-    # 3. Generate daily report
-    try:
-        logger.info("[stage] Generating daily report...")
-        stage_start = time.perf_counter()
-        report = generate_daily_report(analyses)
-    except Exception as exc:
-        raise PipelineError(f"Failed to generate the daily report: {exc}") from exc
-
-    logger.info(
-        f"[stage] Report generated in {time.perf_counter() - stage_start:.2f}s; "
-        f"total request time {time.perf_counter() - request_start:.2f}s."
-    )
-    return report
+        if analysis_runtime is not None:
+            return await generate_report(analysis_runtime=analysis_runtime)
+        return await generate_report()
+    except ReportWorkflowError as exc:
+        raise PipelineError(
+            f"Failed during {exc.stage}."
+        ) from (exc.__cause__ or exc)
 
 
-async def main():
-
-    report = await process_all_emails()
+async def main(analysis_runtime: EmailAnalysisRuntime | None = None) -> None:
+    report = await process_all_emails(analysis_runtime)
 
     logger.info("=" * 60)
     logger.info("DAILY EMAIL REPORT")
     logger.info("=" * 60)
-
     logger.info("Total emails: %s", report.total_emails)
-
     logger.info(
         "Report sections generated: important_updates=%d action_items=%d "
         "deadlines=%d events=%d priority_emails=%d",
@@ -149,11 +53,25 @@ async def main():
     )
 
 
+async def run_pipeline() -> None:
+    async with open_email_analysis_runtime() as runtime:
+        await main(runtime)
+
+
 def run_cli() -> int:
     try:
-        asyncio.run(main())
+        asyncio.run(run_pipeline())
     except PipelineError as exc:
-        logger.error("Pipeline failed; error_type=%s.", type(exc).__name__)
+        logger.error(
+            "Pipeline failed; error_type=%s.",
+            email_report.error_type_summary(exc.__cause__ or exc),
+        )
+        return 1
+    except Exception as exc:
+        logger.error(
+            "Unexpected pipeline failure; error_type=%s.",
+            email_report.error_type_summary(exc),
+        )
         return 1
     return 0
 

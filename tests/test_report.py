@@ -3,6 +3,7 @@ import logging
 
 from app.models.analysis import (
     DailyReport,
+    DateReference,
     EmailAnalysis,
     ActionItem,
 )
@@ -23,10 +24,32 @@ def test_generate_daily_report():
                 ActionItem(
                     task="Complete the project report",
                     deadline="2026-10-02 17:00",
+                    structured_deadline=DateReference(
+                        original_phrase="October 2, 2026 at 5 PM",
+                        normalized_datetime="2026-10-02T17:00:00+05:30",
+                        evidence="Submit the report by October 2, 2026 at 5 PM.",
+                        resolution_status="resolved",
+                    ),
                 )
             ],
             deadlines=["2026-10-02 17:00"],
-            events=[],
+            events=["Team meeting Thursday at 3 PM"],
+            structured_deadlines=[
+                DateReference(
+                    original_phrase="October 2, 2026 at 5 PM",
+                    normalized_datetime="2026-10-02T17:00:00+05:30",
+                    evidence="Submit the report by October 2, 2026 at 5 PM.",
+                    resolution_status="resolved",
+                )
+            ],
+            structured_events=[
+                DateReference(
+                    original_phrase="Thursday at 3 PM",
+                    normalized_datetime="2026-10-01T15:00:00+05:30",
+                    evidence="Team meeting Thursday at 3 PM.",
+                    resolution_status="resolved",
+                )
+            ],
         )
     ]
 
@@ -42,6 +65,17 @@ def test_generate_daily_report():
 
     assert report.action_items[0].task == (
         "Complete the project report"
+    )
+    assert report.action_items[0].deadline == "2026-10-02 17:00"
+    assert report.action_items[0].structured_deadline.normalized_datetime.isoformat() == (
+        "2026-10-02T17:00:00+05:30"
+    )
+    assert report.deadlines[0].date_details.evidence == (
+        "Submit the report by October 2, 2026 at 5 PM."
+    )
+    assert report.events[0].event == "Team meeting Thursday at 3 PM"
+    assert report.events[0].date_details.normalized_datetime.isoformat() == (
+        "2026-10-01T15:00:00+05:30"
     )
 
     assert report.priority_emails[0].priority == "high"

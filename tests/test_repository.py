@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -13,7 +13,7 @@ from app.db.models import (
     TaskRecord,
 )
 from app.db.repository import EmailAlreadyProcessing, EmailRepository
-from app.models.analysis import ActionItem, EmailAnalysis
+from app.models.analysis import ActionItem, DateReference, EmailAnalysis
 from app.models.email import Email
 
 
@@ -43,9 +43,38 @@ def make_analysis(message_id: str) -> EmailAnalysis:
         category="work",
         is_important=True,
         priority="high",
-        action_items=[ActionItem(task="Review the request", deadline="Friday")],
+        action_items=[
+            ActionItem(
+                task="Review the request",
+                deadline="Friday",
+                structured_deadline=DateReference(
+                    original_phrase="Friday",
+                    normalized_date=date(2026, 10, 23),
+                    evidence="Please review by Friday.",
+                    resolution_status="resolved",
+                ),
+            )
+        ],
         deadlines=["Friday"],
         events=["Team meeting"],
+        structured_deadlines=[
+            DateReference(
+                original_phrase="Friday",
+                normalized_date=date(2026, 10, 23),
+                evidence="Please review by Friday.",
+                resolution_status="resolved",
+            )
+        ],
+        structured_events=[
+            DateReference(
+                original_phrase="Thursday at 3 PM",
+                normalized_datetime=datetime.fromisoformat(
+                    "2026-10-22T15:00:00+05:30"
+                ),
+                evidence="Team meeting on Thursday at 3 PM.",
+                resolution_status="resolved",
+            )
+        ],
     )
 
 
@@ -99,7 +128,40 @@ def test_saved_analysis_is_reused_in_later_run(repository):
         assert len(tasks) == 1
         assert tasks[0].description == "Review the request"
         assert tasks[0].status == "open"
+        assert saved.structured_deadlines[0].normalized_date == date(2026, 10, 23)
+        assert saved.structured_events[0].normalized_datetime.isoformat() == (
+            "2026-10-22T15:00:00+05:30"
+        )
+        assert tasks[0].structured_deadline["normalized_date"] == "2026-10-23"
         assert session.get(ProcessingRunRecord, second_run_id).emails_succeeded == 1
+
+
+def test_legacy_rows_without_structured_dates_load_as_unresolved(repository):
+    repo, factory = repository
+    email = make_email()
+    run_id, records = repo.start_run("mailbox-a", [email])
+    record = records[email.id]
+    attempt_id = repo.mark_processing(run_id, record.id)
+    assert attempt_id is not None
+    repo.mark_processed(run_id, record.id, attempt_id, make_analysis(email.id))
+
+    with factory.begin() as session:
+        analysis = session.scalar(
+            select(AnalysisRecord).where(AnalysisRecord.email_id == record.id)
+        )
+        analysis.structured_deadlines = None
+        analysis.structured_events = None
+        analysis.tasks[0].structured_deadline = None
+
+    saved = repo.get_analysis(record.id)
+
+    assert saved is not None
+    assert saved.deadlines == ["Friday"]
+    assert saved.events == ["Team meeting"]
+    assert saved.structured_deadlines[0].original_phrase == "Friday"
+    assert saved.structured_deadlines[0].resolution_status == "unresolved"
+    assert saved.structured_events[0].resolution_status == "unresolved"
+    assert saved.action_items[0].structured_deadline.resolution_status == "unresolved"
 
 
 def test_failed_processing_records_status_and_error_type(repository):
@@ -145,6 +207,51 @@ def test_stale_processing_checkpoint_is_recovered(repository):
         assert recovered_records[email.id].status == "pending"
         assert saved_email.status == "pending"
         assert saved_attempt.status == "interrupted"
+        assert saved_run.status == "interrupted"
+
+
+def test_processing_checkpoint_from_terminal_run_is_recovered_immediately(repository):
+    repo, factory = repository
+    email = make_email()
+    run_id, records = repo.start_run("mailbox-a", [email])
+    record = records[email.id]
+    attempt_id = repo.mark_processing(run_id, record.id)
+    assert attempt_id is not None
+    with factory.begin() as session:
+        saved_run = session.get(ProcessingRunRecord, run_id)
+        saved_run.status = "partial"
+        saved_run.finished_at = datetime.now(timezone.utc)
+
+    _, recovered_records = repo.start_run("mailbox-a", [email])
+
+    with factory() as session:
+        saved_email = session.get(EmailRecord, record.id)
+        saved_attempt = session.get(ProcessingAttemptRecord, attempt_id)
+        saved_run = session.get(ProcessingRunRecord, run_id)
+        assert recovered_records[email.id].status == "pending"
+        assert saved_email.status == "pending"
+        assert saved_attempt.status == "interrupted"
+        assert saved_run.status == "partial"
+
+
+def test_finish_run_releases_unfinished_processing_attempt(repository):
+    repo, factory = repository
+    email = make_email()
+    run_id, records = repo.start_run("mailbox-a", [email])
+    record = records[email.id]
+    attempt_id = repo.mark_processing(run_id, record.id)
+    assert attempt_id is not None
+
+    repo.finish_run(run_id)
+
+    with factory() as session:
+        saved_email = session.get(EmailRecord, record.id)
+        saved_attempt = session.get(ProcessingAttemptRecord, attempt_id)
+        saved_run = session.get(ProcessingRunRecord, run_id)
+        assert saved_email.status == "pending"
+        assert saved_email.processing_started_at is None
+        assert saved_attempt.status == "interrupted"
+        assert saved_attempt.error_type == "InterruptedProcessing"
         assert saved_run.status == "interrupted"
 
 

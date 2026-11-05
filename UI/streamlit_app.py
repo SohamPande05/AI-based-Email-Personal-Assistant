@@ -218,6 +218,20 @@ def email_reference(item: dict) -> str:
     return str(item.get("email_id") or "Email reference unavailable")
 
 
+def render_date_details(value: object) -> None:
+    if not isinstance(value, dict):
+        return
+    status = value.get("resolution_status")
+    normalized = value.get("normalized_datetime") or value.get("normalized_date")
+    if status == "resolved" and normalized:
+        timezone_name = value.get("timezone") or "timezone unavailable"
+        st.caption(f"Normalized: {normalized} ({timezone_name})")
+    elif status in {"ambiguous", "unresolved"}:
+        st.caption(f"Date resolution: {status}")
+    if value.get("evidence"):
+        st.caption(f"Evidence: {value['evidence']}")
+
+
 def render_overview(
     overview_slot,
     *,
@@ -588,6 +602,7 @@ elif "daily_report" in st.session_state:
                         metadata.append(f"Due: {deadline}")
                     metadata.append(reference)
                     st.caption(" · ".join(metadata))
+                    render_date_details(item.get("structured_deadline"))
                 with c2:
                     st.markdown("<div style='height:.35rem'></div>", unsafe_allow_html=True)
                     st.caption("Completed" if st.session_state.get(f"task_done_{i}", False) else "To do")
@@ -606,6 +621,7 @@ elif "daily_report" in st.session_state:
                 with st.container(border=True):
                     st.markdown(f"**{item.get('deadline') or 'Date unspecified'}**")
                     st.caption(email_reference(item))
+                    render_date_details(item.get("date_details"))
         else:
             empty_state("No deadlines found.")
     with schedule_right:
@@ -616,6 +632,7 @@ elif "daily_report" in st.session_state:
                 with st.container(border=True):
                     st.write(item.get("event") or "Unspecified event")
                     st.caption(email_reference(item))
+                    render_date_details(item.get("date_details"))
         else:
             empty_state("No upcoming events found.")
 

@@ -105,6 +105,8 @@ class AnalysisRecord(Base):
     priority: Mapped[str] = mapped_column(String(10), nullable=False)
     deadlines: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     events: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    structured_deadlines: Mapped[list[dict] | None] = mapped_column(JSON)
+    structured_events: Mapped[list[dict] | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     email: Mapped[EmailRecord] = relationship(back_populates="analysis")
@@ -135,6 +137,7 @@ class TaskRecord(Base):
     )
     description: Mapped[str] = mapped_column(Text, nullable=False)
     deadline: Mapped[str | None] = mapped_column(Text)
+    structured_deadline: Mapped[dict | None] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="open")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

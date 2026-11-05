@@ -38,12 +38,29 @@ The goal is to help a user quickly understand what matters most in their inbox w
 The approved model provider is Ollama, using the
 [Microsoft Agent Framework Ollama connector](https://github.com/microsoft/agent-framework/blob/main/python/packages/ollama/README.md)
 (`agent-framework-ollama`). The model defaults to `llama3.1:8b`; set
-`OLLAMA_MODEL` to use a different Ollama model tag. The initial prototype used
-Gemini Flash's free tier, but 503 service-unavailable errors during high load
-and 429 quota/credit exhaustion made analysis dependent on external availability
-and free-tier limits. We switched to local Llama 3.1:8B with Ollama for more
-reliable POC development, independence from hosted quotas, and local processing
-of email data.
+`OLLAMA_MODEL` to use a different non-empty Ollama model tag. `OLLAMA_HOST`
+defaults to `http://localhost:11434` and must be an HTTP(S) URL.
+`OLLAMA_TIMEOUT` defaults to 120 seconds and must be a positive finite number.
+Invalid values fail application startup or CLI initialization instead of
+silently falling back to defaults.
+
+The API and CLI each create one Ollama async client for their application run,
+reuse it across email analyses, and close it when the run ends. The Ollama
+connector and Microsoft Agent Framework `Agent` are created per analysis; only
+the underlying Ollama async client is shared. The connector accepts an injected
+Ollama `AsyncClient`, which lets the application configure the HTTP timeout and
+own its cleanup. This keeps connector and agent state isolated while reusing
+the async HTTP connection pool recommended by
+[HTTPX](https://www.python-httpx.org/async/).
+The connector documentation does not claim concurrent safety for shared
+connector or agent instances, so those objects are not cached; tests exercise
+overlapping analyses through the shared underlying client.
+
+The initial prototype used Gemini Flash's free tier, but 503
+service-unavailable errors during high load and 429 quota/credit exhaustion
+made analysis dependent on external availability and free-tier limits. We
+switched to local Llama 3.1:8B with Ollama for more reliable POC development,
+independence from hosted quotas, and local processing of email data.
 
 The pinned connector supports `agent-framework-core>=1.13,<2` and requires
 `ollama>=0.5.3,<0.5.4`. The project's core version is within that supported
@@ -53,8 +70,29 @@ In PowerShell, pull the configured model before starting the application:
 
 ```powershell
 $env:OLLAMA_MODEL = "llama3.1:8b"
+$env:OLLAMA_HOST = "http://localhost:11434"
+$env:OLLAMA_TIMEOUT = "120"
 ollama pull $env:OLLAMA_MODEL
 ```
+
+## Date and time interpretation
+
+The report keeps the original `deadline` and `event` strings for existing API
+consumers and adds structured date details alongside them. Structured values
+include the source phrase, matching email evidence, resolution status, and
+either an ISO calendar date or an ISO timezone-aware datetime. Relative
+phrases are resolved from the email's received timestamp converted to
+`Asia/Kolkata` (Gmail timestamps are UTC; naive timestamps are treated as UTC).
+Only ISO dates, named dates with a year, relative day phrases, and weekday
+phrases are normalized; ambiguous phrases such as `next week`, numeric dates
+with unclear ordering, or dates without a year remain unresolved/ambiguous
+rather than being guessed.
+
+Existing saved date strings are retained. The structured-date migration
+backfills them with unresolved references (without inventing dates or
+evidence); newly processed emails include normalized values when the phrase
+and its evidence can be matched to the source message. Apply schema changes
+with `alembic upgrade head`.
 
 ## Tech Stack
 
@@ -86,6 +124,7 @@ Email Personal Assistant POC/
 │   ├── services/
 │   │   ├── __init__.py
 │   │   ├── ai_agent.py
+│   │   ├── date_resolution.py
 │   │   ├── email_processor.py
 │   │   ├── gmail_client.py
 │   │   └── report_generator.py
@@ -242,6 +281,19 @@ Run the test suite with:
 ```powershell
 python -m pytest
 ```
+
+The action-extraction golden set is also available against the configured
+Ollama model. It is skipped during normal test runs; set the opt-in flag after
+starting Ollama and pulling `OLLAMA_MODEL`:
+
+```powershell
+$env:RUN_OLLAMA_EVAL = "1"
+python -m pytest tests/test_ollama_action_extraction.py
+```
+
+The evaluation checks that a report submission with an attachment requirement
+is one action, while an independent budget request and hotel-booking request
+remain separate actions.
 
 ## Persistent storage and deduplication
 

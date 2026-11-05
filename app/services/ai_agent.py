@@ -3,8 +3,10 @@
 import asyncio
 import json
 import logging
-import os
 import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Protocol, cast
 
 from agent_framework import Agent
 from agent_framework.exceptions import (
@@ -16,14 +18,16 @@ from agent_framework.exceptions import (
     ChatClientContentFilterException,
 )
 from agent_framework.ollama import OllamaChatClient, OllamaChatOptions
+from ollama import AsyncClient as OllamaAsyncClient
 from pydantic import ValidationError
 
-from app.models.analysis import EmailAnalysis, EmailAnalysisFields
+from app.models.analysis import ActionItem, EmailAnalysis, EmailAnalysisFields
 from app.models.email import Email
+from app.services.date_resolution import resolve_date_reference
+from app.settings import OllamaSettings
 
 
 logger = logging.getLogger(__name__)
-DEFAULT_OLLAMA_MODEL = "llama3.1:8b"
 MAX_ANALYSIS_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 0.5
 
@@ -32,12 +36,50 @@ class EmailAnalysisError(RuntimeError):
     """Raised when the AI agent cannot produce an email analysis."""
 
 
-def create_email_agent() -> Agent[OllamaChatOptions[None]]:
+class EmailAnalysisRuntime:
+    """Owns the shared Ollama transport while creating isolated agents."""
 
-    client = OllamaChatClient(
-        model=os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
+    def __init__(
+        self,
+        client: OllamaAsyncClient,
+        settings: OllamaSettings,
+    ) -> None:
+        self._client = client
+        self._settings = settings
+
+    def create_agent(self) -> Agent[OllamaChatOptions[None]]:
+        connector = OllamaChatClient(
+            host=str(self._settings.host),
+            model=self._settings.model,
+            client=self._client,
+        )
+        return create_email_agent(connector)
+
+
+class _ClosableOllamaClient(Protocol):
+    async def close(self) -> None: ...
+
+
+@asynccontextmanager
+async def open_email_analysis_runtime(
+    settings: OllamaSettings | None = None,
+) -> AsyncGenerator[EmailAnalysisRuntime, None]:
+    """Create one reusable connector client and close its HTTP resources on exit."""
+    settings = settings or OllamaSettings()
+    ollama_client = OllamaAsyncClient(
+        host=str(settings.host),
+        timeout=settings.timeout,
     )
+    try:
+        yield EmailAnalysisRuntime(ollama_client, settings)
+    finally:
+        # ollama 0.5.3 implements close(), though its installed stub omits it.
+        await cast(_ClosableOllamaClient, ollama_client).close()
 
+
+def create_email_agent(
+    client: OllamaChatClient,
+) -> Agent[OllamaChatOptions[None]]:
     return Agent(
         client=client,
         name="EmailPersonalAssistant",
@@ -76,9 +118,17 @@ def create_email_agent() -> Agent[OllamaChatOptions[None]]:
                     - MEDIUM: requires attention/action but is not urgent.
                     - LOW: informational, promotional, routine, or no action required.
                 - action_items should contain specific things the recipient needs to do.
+                - Create one action item per distinct requested outcome. Do not
+                split one deliverable into redundant task variants (for example,
+                separate "complete the report" and "submit the report" items when
+                submission is the requested outcome). Include required steps or
+                conditions in that action's wording. Use separate items only when
+                the email requests independently meaningful work.
                 - deadlines should contain explicit deadlines mentioned in the email.
                 - events should contain meetings, appointments, interviews, or other
                 scheduled events.
+                - For every deadline or event, preserve the date/time wording from
+                the email rather than converting it to a guessed calendar date.
                 - If a field has no relevant information, return an empty list.
                 - Never infer a deadline, action, or event that is not supported by
                 the email.
@@ -103,9 +153,7 @@ def create_email_agent() -> Agent[OllamaChatOptions[None]]:
                     "is_important": true,
                     "priority": "high",
                     "action_items": [
-                        {"task": "Complete the project report", "deadline": "Friday, 5 PM"},
-                        {"task": "Attach the final presentation", "deadline": null},
-                        {"task": "Submit the report", "deadline": "Friday, 5 PM"}
+                        {"task": "Submit the project report with the final presentation attached", "deadline": "Friday, 5 PM"}
                     ],
                     "deadlines": [
                         "Friday, 5 PM"
@@ -162,12 +210,49 @@ def create_email_agent() -> Agent[OllamaChatOptions[None]]:
                     "events": []
                 }
 
+                Example 4:
+
+                Email:
+                "Please send the updated budget to Finance. Also, book a hotel for
+                the conference."
+
+                Expected analysis:
+                {
+                    "summary": "The recipient should send the updated budget to Finance and book a conference hotel.",
+                    "category": "work",
+                    "is_important": true,
+                    "priority": "medium",
+                    "action_items": [
+                        {"task": "Send the updated budget to Finance", "deadline": null},
+                        {"task": "Book a hotel for the conference", "deadline": null}
+                    ],
+                    "deadlines": [],
+                    "events": []
+                }
+
                 Now analyze the provided email according to these rules and examples.
 
                                 ''',
         )
 
-async def analyze_email(email: Email) -> EmailAnalysis:
+
+async def analyze_email(
+    email: Email,
+    *,
+    runtime: EmailAnalysisRuntime | None = None,
+) -> EmailAnalysis:
+    """Analyze an email, reusing a supplied app runtime or owning a short-lived one."""
+    if runtime is not None:
+        return await _analyze_email_with_runtime(email, runtime)
+
+    async with open_email_analysis_runtime() as temporary_runtime:
+        return await _analyze_email_with_runtime(email, temporary_runtime)
+
+
+async def _analyze_email_with_runtime(
+    email: Email,
+    runtime: EmailAnalysisRuntime,
+) -> EmailAnalysis:
     email_data = json.dumps(
         {
             "sender": email.sender,
@@ -186,16 +271,15 @@ async def analyze_email(email: Email) -> EmailAnalysis:
     request_start = time.perf_counter()
     response = None
     attempt = 0
+    agent = runtime.create_agent()
 
     for attempt in range(1, MAX_ANALYSIS_ATTEMPTS + 1):
         try:
-            agent = create_email_agent()
             response = await agent.run(
                 prompt,
                 options={"response_format": EmailAnalysisFields},
             )
         except AgentFrameworkException as exc:
-            duration = time.perf_counter() - request_start
             status_code = getattr(exc, "status_code", None)
             is_retryable = (
                 isinstance(exc, ChatClientException)
@@ -223,12 +307,6 @@ async def analyze_email(email: Email) -> EmailAnalysis:
                 await asyncio.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
                 continue
 
-            logger.error(
-                "email_analysis_failed duration_seconds=%.3f attempts=%d error_type=%s",
-                duration,
-                attempt,
-                type(exc).__name__,
-            )
             raise EmailAnalysisError(
                 f"AI agent failed to analyze email '{email.id}': {exc}"
             ) from exc
@@ -237,13 +315,6 @@ async def analyze_email(email: Email) -> EmailAnalysis:
 
     response_value = getattr(response, "value", None)
     if response_value is None:
-        duration = time.perf_counter() - request_start
-        logger.error(
-            "email_analysis_failed duration_seconds=%.3f attempts=%d "
-            "reason=missing_structured_output",
-            duration,
-            attempt,
-        )
         raise EmailAnalysisError(
             f"AI agent returned no structured analysis for email '{email.id}'."
         )
@@ -251,21 +322,39 @@ async def analyze_email(email: Email) -> EmailAnalysis:
     try:
         analysis_fields = EmailAnalysisFields.model_validate(response_value)
     except ValidationError as exc:
-        duration = time.perf_counter() - request_start
-        logger.error(
-            "email_analysis_failed duration_seconds=%.3f attempts=%d "
-            "reason=invalid_structured_output error_type=%s",
-            duration,
-            attempt,
-            type(exc).__name__,
-        )
         raise EmailAnalysisError(
             f"AI agent returned an invalid analysis for email '{email.id}'."
         ) from exc
 
+    source_text = f"{email.subject}\n{email.body}"
+    analysis_data = analysis_fields.model_dump(exclude={"action_items"})
+    analysis_data["action_items"] = [
+        ActionItem(
+            task=item.task,
+            deadline=item.deadline,
+            structured_deadline=(
+                resolve_date_reference(
+                    item.deadline,
+                    source_text,
+                    email.received_at,
+                )
+                if item.deadline
+                else None
+            ),
+        )
+        for item in analysis_fields.action_items
+    ]
     analysis = EmailAnalysis(
         email_id=email.id,
-        **analysis_fields.model_dump(),
+        **analysis_data,
+        structured_deadlines=[
+            resolve_date_reference(phrase, source_text, email.received_at)
+            for phrase in analysis_fields.deadlines
+        ],
+        structured_events=[
+            resolve_date_reference(phrase, source_text, email.received_at)
+            for phrase in analysis_fields.events
+        ],
     )
 
     logger.info(
