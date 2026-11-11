@@ -16,8 +16,9 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from httplib2 import HttpLib2Error
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from app.models.email import Email
+from app.settings import AuthSettings
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -87,9 +88,46 @@ def _execute_request(request, action: str) -> dict:
     return response
 
 
-def get_gmail_service():
-    creds = None
+def get_gmail_service(
+    *,
+    access_token: SecretStr | None = None,
+    allow_local_oauth: bool = False,
+):
+    if access_token is not None:
+        token = access_token.get_secret_value()
+        if not token:
+            raise GmailClientError("The Gmail access token is empty.")
+        creds = Credentials(token=token, scopes=SCOPES)
+    elif allow_local_oauth:
+        try:
+            settings = AuthSettings()
+        except ValidationError as exc:
+            raise GmailClientError(
+                "Local Gmail OAuth requires valid development settings."
+            ) from exc
+        if not settings.gmail_local_oauth_enabled:
+            raise GmailClientError(
+                "Set GMAIL_LOCAL_OAUTH_ENABLED=true for local Gmail OAuth."
+            )
+        creds = _get_local_gmail_credentials()
+    else:
+        raise GmailClientError(
+            "Gmail authorization is required. Local OAuth is disabled."
+        )
 
+    try:
+        return build(
+            "gmail",
+            "v1",
+            credentials=creds,
+        )
+    except (GoogleAuthError, HttpError, HttpLib2Error, OSError, ValueError) as exc:
+        raise GmailClientError("Unable to initialize the Gmail API client.") from exc
+
+
+def _get_local_gmail_credentials():
+    """Load or acquire credentials only for explicitly enabled local development."""
+    creds = None
     # Reuse a saved authorization when available; refresh it if it has expired.
     if TOKEN_FILE.exists():
         try:
@@ -139,15 +177,7 @@ def get_gmail_service():
         raise GmailClientError(
             "Gmail authorization succeeded, but the token could not be saved."
         ) from exc
-
-    try:
-        return build(
-            "gmail",
-            "v1",
-            credentials=creds,
-        )
-    except (GoogleAuthError, HttpError, HttpLib2Error, OSError, ValueError) as exc:
-        raise GmailClientError("Unable to initialize the Gmail API client.") from exc
+    return creds
 
 
 def decode_header_value(value: str) -> str:
@@ -265,6 +295,9 @@ def fetch_emails(
     query: str = DEFAULT_GMAIL_QUERY,
     max_results: int = DEFAULT_MAX_RESULTS,
     received_on: date | None = None,
+    *,
+    access_token: SecretStr | None = None,
+    allow_local_oauth: bool = False,
 ) -> list[Email]:
     if (
         isinstance(max_results, bool)
@@ -273,7 +306,12 @@ def fetch_emails(
     ):
         raise ValueError("max_results must be a positive integer.")
 
-    service = get_gmail_service()
+    if access_token is not None:
+        service = get_gmail_service(access_token=access_token)
+    elif allow_local_oauth:
+        service = get_gmail_service(allow_local_oauth=True)
+    else:
+        service = get_gmail_service()
     emails = []
     # Gmail returns a continuation token when more results are available.
     page_token = None

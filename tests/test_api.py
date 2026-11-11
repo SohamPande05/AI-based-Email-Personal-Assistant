@@ -5,23 +5,74 @@ from datetime import date, datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import create_engine, select
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import sessionmaker
 
 from app import main as main_module
+from app.authentication import InvalidBearerToken
 from app.db.base import Base
-from app.db.models import ProcessingAttemptRecord
+from app.db.models import MailboxRecord, ProcessingAttemptRecord
 from app.db.repository import EmailRepository
 from app.main import app
 from app.models.analysis import ActionItem, DateReference, EmailAnalysis
 from app.models.email import Email
 from app.services.ai_agent import EmailAnalysisError
+from app.services.clerk_gmail import (
+    GmailScopeNotGranted,
+    GoogleAuthorizationRevoked,
+    GoogleAccountNotConnected,
+    GoogleOAuthCredential,
+    GMAIL_READONLY_SCOPE,
+)
+from app.settings import AuthSettings
 from app.services.sse_protocol import validate_sse_event
 from app.workflows import email_report
 
 
 client = TestClient(app)
+
+
+class StubApiTokenVerifier:
+    def verify(self, token: str) -> str:
+        subjects = {
+            "valid-test-token": "user_test_123",
+            "valid-user-two-token": "user_test_456",
+        }
+        if token not in subjects:
+            raise InvalidBearerToken
+        return subjects[token]
+
+
+class StubGoogleAccountClient:
+    def __init__(self):
+        self.credential = GoogleOAuthCredential(
+            access_token=SecretStr("sensitive-google-token"),
+            external_account_id="eac_google123",
+            scopes=(GMAIL_READONLY_SCOPE,),
+        )
+        self.error: Exception | None = None
+        self.disconnected_users = []
+        self.credential_users = []
+
+    async def get_google_credential(self, user_id, *, require_gmail_scope=True):
+        self.credential_users.append(user_id)
+        if self.error is not None:
+            raise self.error
+        if user_id == "user_test_123":
+            return self.credential
+        return GoogleOAuthCredential(
+            access_token=SecretStr(f"token-for-{user_id}"),
+            external_account_id="eac_google456",
+            scopes=(GMAIL_READONLY_SCOPE,),
+        )
+
+    async def disconnect_google_account(self, user_id):
+        self.disconnected_users.append(user_id)
+        if self.error is not None:
+            raise self.error
+        return True
 
 
 @pytest.fixture(autouse=True)
@@ -35,10 +86,133 @@ def isolated_sqlite_repository(monkeypatch):
     repository = EmailRepository(
         sessionmaker(bind=engine, expire_on_commit=False)
     )
+    app.state.auth_settings = AuthSettings.model_validate({})
+    monkeypatch.delattr(app.state, "clerk_token_verifier", raising=False)
+    monkeypatch.delattr(app.state, "clerk_google_account_client", raising=False)
     monkeypatch.setattr(email_report, "create_repository_from_env", lambda: repository)
     monkeypatch.setattr(email_report, "mailbox_key_from_env", lambda: "test-mailbox")
     yield
+    if hasattr(app.state, "auth_settings"):
+        del app.state.auth_settings
     engine.dispose()
+
+
+def set_clerk_auth_mode(monkeypatch):
+    settings = AuthSettings.model_validate(
+        {
+            "auth_mode": "clerk",
+            "clerk_issuer": "https://clerk.example.test",
+            "clerk_jwks_url": "https://clerk.example.test/.well-known/jwks.json",
+            "clerk_audience": "email-assistant-api",
+            "clerk_authorized_parties": ["https://app.example.test"],
+            "clerk_user_profile_url": "https://accounts.example.test/user",
+            "clerk_streamlit_return_url": "https://app.example.test/",
+        }
+    )
+    google_account_client = StubGoogleAccountClient()
+    monkeypatch.setattr(app.state, "auth_settings", settings, raising=False)
+    monkeypatch.setattr(
+        app.state,
+        "clerk_token_verifier",
+        StubApiTokenVerifier(),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        app.state,
+        "clerk_google_account_client",
+        google_account_client,
+        raising=False,
+    )
+    return google_account_client
+
+
+def test_gmail_authorization_status_exposes_state_not_access_token(
+    monkeypatch,
+    caplog,
+):
+    set_clerk_auth_mode(monkeypatch)
+
+    response = client.get(
+        "/gmail/authorization",
+        headers={"Authorization": "Bearer valid-test-token"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "connected": True,
+        "requires_reconnect": False,
+        "granted_scopes": [GMAIL_READONLY_SCOPE],
+        "required_scopes": [GMAIL_READONLY_SCOPE],
+    }
+    assert "sensitive-google-token" not in response.text
+    assert "sensitive-google-token" not in caplog.text
+
+
+def test_gmail_authorization_status_reports_not_connected(monkeypatch):
+    account_client = set_clerk_auth_mode(monkeypatch)
+    account_client.error = GoogleAccountNotConnected()
+
+    response = client.get(
+        "/gmail/authorization",
+        headers={"Authorization": "Bearer valid-test-token"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["connected"] is False
+    assert response.json()["requires_reconnect"] is False
+
+
+def test_gmail_authorization_status_reports_missing_scope_as_reconnect(
+    monkeypatch,
+):
+    account_client = set_clerk_auth_mode(monkeypatch)
+    account_client.error = GmailScopeNotGranted(("openid", "email"))
+
+    response = client.get(
+        "/gmail/authorization",
+        headers={"Authorization": "Bearer valid-test-token"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["connected"] is False
+    assert response.json()["requires_reconnect"] is True
+    assert response.json()["granted_scopes"] == ["openid", "email"]
+
+
+def test_gmail_authorization_status_reports_revoked_grant_as_reconnect(
+    monkeypatch,
+):
+    account_client = set_clerk_auth_mode(monkeypatch)
+    account_client.error = GoogleAuthorizationRevoked()
+
+    response = client.get(
+        "/gmail/authorization",
+        headers={"Authorization": "Bearer valid-test-token"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["connected"] is False
+    assert response.json()["requires_reconnect"] is True
+
+
+def test_gmail_account_can_be_disconnected_by_verified_owner(monkeypatch):
+    account_client = set_clerk_auth_mode(monkeypatch)
+
+    response = client.delete(
+        "/gmail/authorization",
+        headers={"Authorization": "Bearer valid-test-token"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"disconnected": True}
+    assert account_client.disconnected_users == ["user_test_123"]
+
+
+def test_gmail_authorization_routes_reject_anonymous_users(monkeypatch):
+    set_clerk_auth_mode(monkeypatch)
+    response = client.get("/gmail/authorization")
+
+    assert response.status_code == 401
 
 
 def test_root():
@@ -49,6 +223,39 @@ def test_root():
     assert response.json() == {
         "message": "AI Email Personal Assistant API is running"
     }
+
+
+def test_api_rejects_untrusted_host_header():
+    response = client.get(
+        "/",
+        headers={"Host": "attacker.example.test"},
+    )
+
+    assert response.status_code == 400
+
+
+def test_api_accepts_configured_trusted_host(monkeypatch):
+    settings = AuthSettings.model_validate(
+        {"api_trusted_hosts": ["api.example.test"]}
+    )
+    monkeypatch.setattr(app.state, "auth_settings", settings, raising=False)
+
+    response = client.get(
+        "/",
+        headers={"Host": "api.example.test"},
+    )
+
+    assert response.status_code == 200
+
+
+def test_api_does_not_enable_cross_origin_browser_access():
+    response = client.get(
+        "/",
+        headers={"Origin": "https://attacker.example.test"},
+    )
+
+    assert response.status_code == 200
+    assert "access-control-allow-origin" not in response.headers
 
 
 def test_app_lifespan_creates_and_closes_model_runtime(monkeypatch):
@@ -64,8 +271,22 @@ def test_app_lifespan_creates_and_closes_model_runtime(monkeypatch):
         finally:
             lifecycle.append("closed")
 
-    async def fake_generate_report(selected_date=None, *, analysis_runtime=None):
-        observed_runtimes.append(analysis_runtime)
+    async def fake_generate_report(
+        selected_date=None,
+        *,
+        analysis_runtime=None,
+        gmail_access_token=None,
+        allow_local_gmail_oauth=False,
+        owner_subject=None,
+    ):
+        observed_runtimes.append(
+            (
+                analysis_runtime,
+                gmail_access_token,
+                allow_local_gmail_oauth,
+                owner_subject,
+            )
+        )
         return {"ready": True}
 
     monkeypatch.setattr(main_module, "open_email_analysis_runtime", fake_open_runtime)
@@ -76,11 +297,52 @@ def test_app_lifespan_creates_and_closes_model_runtime(monkeypatch):
         response = lifespan_client.get("/daily-report")
         assert response.status_code == 200
         assert response.json() == {"ready": True}
-        assert observed_runtimes == [runtime]
+        assert observed_runtimes == [(runtime, None, False, None)]
         assert lifecycle == ["created"]
 
     assert lifecycle == ["created", "closed"]
     assert not hasattr(app.state, "email_analysis_runtime")
+
+
+def test_clerk_lifespan_configures_and_clears_token_verifier(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("AUTH_MODE", "clerk")
+    monkeypatch.setenv("CLERK_ISSUER", "https://example.clerk.accounts.dev")
+    monkeypatch.setenv(
+        "CLERK_JWKS_URL",
+        "https://example.clerk.accounts.dev/.well-known/jwks.json",
+    )
+    monkeypatch.setenv("CLERK_AUDIENCE", "email-assistant-api")
+    monkeypatch.setenv(
+        "CLERK_AUTHORIZED_PARTIES",
+        '["https://email.example.com"]',
+    )
+    monkeypatch.setenv(
+        "CLERK_USER_PROFILE_URL",
+        "https://accounts.example.clerk.accounts.dev/user",
+    )
+    monkeypatch.setenv(
+        "CLERK_STREAMLIT_RETURN_URL",
+        "https://email.example.com/",
+    )
+    monkeypatch.setenv("CLERK_SECRET_KEY", "sk_test_example")
+
+    @asynccontextmanager
+    async def fake_open_runtime():
+        yield object()
+
+    monkeypatch.setattr(main_module, "open_email_analysis_runtime", fake_open_runtime)
+
+    with TestClient(app) as lifespan_client:
+        assert app.state.auth_settings.auth_mode == "clerk"
+        assert app.state.clerk_token_verifier is not None
+        assert app.state.clerk_google_account_client is not None
+        response = lifespan_client.get("/daily-report")
+        assert response.status_code == 401
+
+    assert not hasattr(app.state, "auth_settings")
+    assert not hasattr(app.state, "clerk_token_verifier")
+    assert not hasattr(app.state, "clerk_google_account_client")
 
 
 def make_email(email_id: str) -> Email:
@@ -112,7 +374,7 @@ def parse_sse_events(response_text: str) -> list[dict]:
 
 
 def test_daily_report_hides_internal_error_details(monkeypatch):
-    def fail_to_load(selected_date=None):
+    def fail_to_load(selected_date=None, **kwargs):
         raise OSError("sensitive local path")
 
     monkeypatch.setattr(email_report, "load_emails", fail_to_load)
@@ -134,7 +396,7 @@ def test_daily_report_sanitizes_and_logs_unexpected_failure_once(
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None: [],
+        lambda selected_date=None, **kwargs: [],
     )
 
     def fail_to_generate(analyses):
@@ -155,7 +417,11 @@ def test_daily_report_sanitizes_and_logs_unexpected_failure_once(
 
 def test_daily_report_returns_generated_report(monkeypatch):
     emails = [make_email("email-1"), make_email("email-2")]
-    monkeypatch.setattr(email_report, "load_emails", lambda selected_date=None: emails)
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None, **kwargs: emails,
+    )
 
     async def analyze(email):
         return EmailAnalysis(
@@ -206,7 +472,11 @@ def test_daily_report_returns_generated_report(monkeypatch):
 
 
 def test_daily_report_returns_empty_report_for_empty_inbox(monkeypatch):
-    monkeypatch.setattr(email_report, "load_emails", lambda selected_date=None: [])
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None, **kwargs: [],
+    )
 
     response = client.get("/daily-report")
 
@@ -221,6 +491,228 @@ def test_daily_report_returns_empty_report_for_empty_inbox(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("path", ["/daily-report", "/daily-report/stream"])
+def test_report_routes_require_bearer_authentication_in_clerk_mode(
+    monkeypatch,
+    path,
+):
+    set_clerk_auth_mode(monkeypatch)
+
+    response = client.get(path)
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_authenticated_clerk_user_can_access_daily_report(monkeypatch):
+    set_clerk_auth_mode(monkeypatch)
+    report_calls = []
+
+    async def generate_report(
+        selected_date=None,
+        *,
+        analysis_runtime=None,
+        gmail_access_token=None,
+        allow_local_gmail_oauth=False,
+        owner_subject=None,
+    ):
+        report_calls.append(
+            (
+                selected_date,
+                analysis_runtime,
+                gmail_access_token,
+                allow_local_gmail_oauth,
+                owner_subject,
+            )
+        )
+        return {"subject": "from verified user"}
+
+    monkeypatch.setattr(email_report, "generate_report", generate_report)
+    google_client = app.state.clerk_google_account_client
+
+    response = client.get(
+        "/daily-report",
+        headers={"Authorization": "Bearer valid-test-token"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"subject": "from verified user"}
+    assert report_calls == [
+        (None, None, google_client.credential.access_token, False, "user_test_123")
+    ]
+    assert google_client.credential_users == ["user_test_123"]
+
+
+def test_report_routes_reject_invalid_clerk_token(monkeypatch):
+    set_clerk_auth_mode(monkeypatch)
+
+    response = client.get(
+        "/daily-report/stream",
+        headers={"Authorization": "Bearer invalid-test-token"},
+    )
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_authenticated_clerk_user_can_access_report_stream(monkeypatch):
+    account_client = set_clerk_auth_mode(monkeypatch)
+    observed_credentials = []
+
+    def load_emails(
+        *,
+        selected_date,
+        access_token,
+        allow_local_oauth,
+    ):
+        observed_credentials.append(
+            (selected_date, access_token, allow_local_oauth)
+        )
+        return []
+
+    monkeypatch.setattr(email_report, "load_emails", load_emails)
+
+    response = client.get(
+        "/daily-report/stream",
+        headers={"Authorization": "Bearer valid-test-token"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert parse_sse_events(response.text)[-1]["type"] == "completed"
+    assert "sensitive-google-token" not in response.text
+    assert observed_credentials == [
+        (None, account_client.credential.access_token, False)
+    ]
+    assert account_client.credential_users == ["user_test_123"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [GoogleAccountNotConnected(), GoogleAuthorizationRevoked()],
+)
+def test_report_rejects_missing_or_revoked_gmail_grant_without_fallback(
+    monkeypatch,
+    error,
+):
+    account_client = set_clerk_auth_mode(monkeypatch)
+    account_client.error = error
+    load_calls = []
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda **kwargs: load_calls.append(kwargs),
+    )
+
+    response = client.get(
+        "/daily-report",
+        headers={"Authorization": "Bearer valid-test-token"},
+    )
+
+    assert response.status_code == 403
+    assert load_calls == []
+
+
+def test_clerk_users_get_isolated_report_persistence_and_ignore_legacy_default(
+    monkeypatch,
+):
+    set_clerk_auth_mode(monkeypatch)
+    monkeypatch.setenv("MAILBOX_KEY", "default")
+    repository = email_report.create_repository_from_env()
+
+    legacy_email = make_email("same-gmail-message")
+    legacy_run_id, legacy_records = repository.start_run(
+        "default",
+        [legacy_email],
+    )
+    legacy_record = legacy_records[legacy_email.id]
+    legacy_attempt_id = repository.mark_processing(
+        legacy_run_id,
+        legacy_record.id,
+    )
+    assert legacy_attempt_id is not None
+    repository.mark_processed(
+        legacy_run_id,
+        legacy_record.id,
+        legacy_attempt_id,
+        make_analysis(legacy_email.id).model_copy(
+            update={"summary": "legacy default mailbox analysis"}
+        ),
+    )
+    repository.finish_run(legacy_run_id)
+
+    def load_for_user(*, selected_date, access_token, allow_local_oauth):
+        body = access_token.get_secret_value()
+        return [
+            Email(
+                id="same-gmail-message",
+                sender="sender@example.com",
+                subject="Private user message",
+                received_at=datetime(2026, 10, 15, 7, 30),
+                body=body,
+            )
+        ]
+
+    analysis_calls = []
+
+    async def analyze(email):
+        analysis_calls.append(email.body)
+        return EmailAnalysis(
+            email_id=email.id,
+            summary=f"Private analysis for {email.body}",
+            category="work",
+            is_important=True,
+            priority="high",
+        )
+
+    monkeypatch.setattr(email_report, "load_emails", load_for_user)
+    monkeypatch.setattr(email_report, "analyze_email", analyze)
+
+    first_user_headers = {"Authorization": "Bearer valid-test-token"}
+    second_user_headers = {"Authorization": "Bearer valid-user-two-token"}
+    first_user_report = client.get(
+        "/daily-report",
+        headers=first_user_headers,
+    ).json()
+    second_user_report = client.get(
+        "/daily-report",
+        headers=second_user_headers,
+    ).json()
+    first_user_reused_report = client.get(
+        "/daily-report",
+        headers=first_user_headers,
+    ).json()
+    second_user_reused_report = client.get(
+        "/daily-report",
+        headers=second_user_headers,
+    ).json()
+
+    assert first_user_report["important_updates"][0]["summary"] == (
+        "Private analysis for sensitive-google-token"
+    )
+    assert second_user_report["important_updates"][0]["summary"] == (
+        "Private analysis for token-for-user_test_456"
+    )
+    assert first_user_reused_report == first_user_report
+    assert second_user_reused_report == second_user_report
+    assert analysis_calls == [
+        "sensitive-google-token",
+        "token-for-user_test_456",
+    ]
+
+    with repository.session_factory() as session:
+        mailbox_keys = set(
+            session.scalars(
+                select(MailboxRecord.account_key)
+            ).all()
+        )
+    assert mailbox_keys == {
+        "default",
+        "clerk:user_test_123",
+        "clerk:user_test_456",
+    }
+
+
 def test_daily_report_fails_fast_when_an_email_analysis_fails(monkeypatch, caplog):
     emails = [
         make_email("email-1"),
@@ -231,7 +723,7 @@ def test_daily_report_fails_fast_when_an_email_analysis_fails(monkeypatch, caplo
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None: emails,
+        lambda selected_date=None, **kwargs: emails,
     )
 
     async def analyze(email):
@@ -256,8 +748,8 @@ def test_daily_report_fails_fast_when_an_email_analysis_fails(monkeypatch, caplo
 def test_daily_report_passes_selected_date_to_loader(monkeypatch):
     selected_dates = []
 
-    def load_for_date(*, selected_date):
-        selected_dates.append(selected_date)
+    def load_for_date(*, selected_date, **kwargs):
+        selected_dates.append((selected_date, kwargs))
         return []
 
     monkeypatch.setattr(email_report, "load_emails", load_for_date)
@@ -265,7 +757,12 @@ def test_daily_report_passes_selected_date_to_loader(monkeypatch):
     response = client.get("/daily-report?date=2026-10-29")
 
     assert response.status_code == 200
-    assert selected_dates == [date(2026, 10, 29)]
+    assert selected_dates == [
+        (
+            date(2026, 10, 29),
+            {"access_token": None, "allow_local_oauth": False},
+        )
+    ]
 
 
 def test_daily_report_rejects_invalid_date():
@@ -291,7 +788,11 @@ def test_daily_report_reuses_saved_analysis_on_next_request(monkeypatch):
         calls.append(email.id)
         return make_analysis(email.id)
 
-    monkeypatch.setattr(email_report, "load_emails", lambda selected_date=None: emails)
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None, **kwargs: emails,
+    )
     monkeypatch.setattr(email_report, "analyze_email", analyze)
     monkeypatch.setattr(email_report, "create_repository_from_env", lambda: repository)
     monkeypatch.setattr(email_report, "mailbox_key_from_env", lambda: "test-mailbox")
@@ -311,7 +812,7 @@ def test_daily_report_reuses_saved_analysis_on_next_request(monkeypatch):
 
 
 def test_stream_hides_report_setup_error(monkeypatch):
-    def fail_to_load(selected_date=None):
+    def fail_to_load(selected_date=None, **kwargs):
         raise OSError("sensitive local path")
 
     monkeypatch.setattr(email_report, "load_emails", fail_to_load)
@@ -340,7 +841,11 @@ def test_stream_reports_partial_completion(monkeypatch, caplog):
             raise EmailAnalysisError("sensitive model error")
         return make_analysis(email.id)
 
-    monkeypatch.setattr(email_report, "load_emails", lambda selected_date=None: emails)
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None, **kwargs: emails,
+    )
     monkeypatch.setattr(email_report, "analyze_email", analyze)
 
     with caplog.at_level("INFO"):
@@ -389,7 +894,7 @@ def test_stream_does_not_convert_unexpected_exception_to_partial_result(
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None: emails,
+        lambda selected_date=None, **kwargs: emails,
     )
 
     async def analyze(email):
@@ -419,8 +924,10 @@ def test_stream_does_not_convert_unexpected_exception_to_partial_result(
 def test_stream_passes_selected_date_to_loader(monkeypatch):
     selected_dates = []
 
-    def load_for_date(*, selected_date):
-        selected_dates.append(selected_date)
+    def load_for_date(*, selected_date, **kwargs):
+        selected_dates.append(
+            (selected_date, kwargs.get("access_token"), kwargs.get("allow_local_oauth"))
+        )
         return []
 
     monkeypatch.setattr(email_report, "load_emails", load_for_date)
@@ -428,7 +935,7 @@ def test_stream_passes_selected_date_to_loader(monkeypatch):
     response = client.get("/daily-report/stream?date=2026-10-29")
     events = parse_sse_events(response.text)
 
-    assert selected_dates == [date(2026, 10, 29)]
+    assert selected_dates == [(date(2026, 10, 29), None, False)]
     assert events[0]["type"] == "started"
     assert events[-1]["type"] == "completed"
     assert events[-1]["status"] == "success"

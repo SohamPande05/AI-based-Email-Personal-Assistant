@@ -12,7 +12,12 @@ from app.db.models import (
     ProcessingRunRecord,
     TaskRecord,
 )
-from app.db.repository import EmailAlreadyProcessing, EmailRepository
+from app.db.repository import (
+    EmailAlreadyProcessing,
+    EmailRepository,
+    RepositoryConfigurationError,
+    mailbox_key_from_env,
+)
 from app.models.analysis import ActionItem, DateReference, EmailAnalysis
 from app.models.email import Email
 
@@ -117,7 +122,7 @@ def test_saved_analysis_is_reused_in_later_run(repository):
     second_record = second_records[email.id]
 
     assert second_record.status == "processed"
-    saved = repo.get_analysis(second_record.id)
+    saved = repo.get_analysis(second_record.id, "mailbox-a")
     assert saved == make_analysis(email.id)
     repo.record_cached_success(second_run_id)
     repo.finish_run(second_run_id)
@@ -153,7 +158,7 @@ def test_legacy_rows_without_structured_dates_load_as_unresolved(repository):
         analysis.structured_events = None
         analysis.tasks[0].structured_deadline = None
 
-    saved = repo.get_analysis(record.id)
+    saved = repo.get_analysis(record.id, "mailbox-a")
 
     assert saved is not None
     assert saved.deadlines == ["Friday"]
@@ -270,3 +275,77 @@ def test_active_email_cannot_be_claimed_by_another_run(repository):
     with factory() as session:
         attempts = session.scalars(select(ProcessingAttemptRecord)).all()
         assert len(attempts) == 1
+
+
+def test_saved_analyses_are_isolated_by_mailbox_owner(repository):
+    repo, _ = repository
+    email = make_email()
+    first_run_id, first_records = repo.start_run("clerk:user-one", [email])
+    second_run_id, second_records = repo.start_run("clerk:user-two", [email])
+
+    for run_id, record_map, summary in (
+        (first_run_id, first_records, "User one's private analysis."),
+        (second_run_id, second_records, "User two's private analysis."),
+    ):
+        record = record_map[email.id]
+        attempt_id = repo.mark_processing(run_id, record.id)
+        assert attempt_id is not None
+        analysis = make_analysis(email.id).model_copy(
+            update={"summary": summary}
+        )
+        repo.mark_processed(run_id, record.id, attempt_id, analysis)
+        repo.finish_run(run_id)
+
+    first_record = first_records[email.id]
+    second_record = second_records[email.id]
+    assert repo.get_analysis(first_record.id, "clerk:user-one").summary == (
+        "User one's private analysis."
+    )
+    assert repo.get_analysis(first_record.id, "clerk:user-two") is None
+    assert repo.get_analysis(second_record.id, "clerk:user-two").summary == (
+        "User two's private analysis."
+    )
+    assert repo.get_analysis(second_record.id, "clerk:user-one") is None
+
+
+def test_run_cannot_claim_email_record_from_another_mailbox(repository):
+    repo, factory = repository
+    email = make_email()
+    first_run_id, _ = repo.start_run("clerk:user-one", [])
+    _, second_records = repo.start_run("clerk:user-two", [email])
+    second_record = second_records[email.id]
+
+    with pytest.raises(RuntimeError, match="another mailbox"):
+        repo.mark_processing(first_run_id, second_record.id)
+
+    with factory() as session:
+        assert session.get(EmailRecord, second_record.id).status == "pending"
+        assert session.scalars(select(ProcessingAttemptRecord)).all() == []
+
+
+@pytest.mark.parametrize(
+    ("app_env", "auth_mode"),
+    [
+        ("production", "development"),
+        ("development", "clerk"),
+    ],
+)
+def test_environment_mailbox_key_requires_verified_owner_in_web_mode(
+    monkeypatch,
+    app_env,
+    auth_mode,
+):
+    monkeypatch.delenv("MAILBOX_KEY", raising=False)
+    monkeypatch.setenv("APP_ENV", app_env)
+    monkeypatch.setenv("AUTH_MODE", auth_mode)
+
+    with pytest.raises(RepositoryConfigurationError, match="verified user identity"):
+        mailbox_key_from_env()
+
+
+def test_environment_mailbox_key_defaults_only_in_local_development(monkeypatch):
+    monkeypatch.delenv("MAILBOX_KEY", raising=False)
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("AUTH_MODE", "development")
+
+    assert mailbox_key_from_env() == "default"

@@ -76,7 +76,22 @@ class EmailRepository:
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self.session_factory = session_factory
 
-# prepares the database records for one processing run.
+    @staticmethod
+    def _require_run_email_scope(
+        session: Session,
+        run_id: uuid.UUID,
+        email_record_id: uuid.UUID,
+    ) -> tuple[ProcessingRunRecord, EmailRecord]:
+        run = session.get(ProcessingRunRecord, run_id)
+        record = session.get(EmailRecord, email_record_id)
+        if (
+            run is None
+            or record is None
+            or run.mailbox_id != record.mailbox_id
+        ):
+            raise RuntimeError("Processing state is missing or belongs to another mailbox.")
+        return run, record
+
     def start_run(
         self,
         mailbox_key: str,
@@ -233,11 +248,21 @@ class EmailRepository:
     def _mailbox_insert(session: Session, mailbox_key: str):
         return sqlite_insert(MailboxRecord).values(account_key=mailbox_key)
 
-# looks up the saved analysis row for the given email record ID.
-    def get_analysis(self, email_record_id: uuid.UUID) -> EmailAnalysis | None:
+# looks up the saved analysis row only inside the caller's mailbox.
+    def get_analysis(
+        self,
+        email_record_id: uuid.UUID,
+        mailbox_key: str,
+    ) -> EmailAnalysis | None:
         with self.session_factory() as session:
             record = session.scalar(
-                select(AnalysisRecord).where(AnalysisRecord.email_id == email_record_id)
+                select(AnalysisRecord)
+                .join(EmailRecord, AnalysisRecord.email_id == EmailRecord.id)
+                .join(MailboxRecord, EmailRecord.mailbox_id == MailboxRecord.id)
+                .where(
+                    AnalysisRecord.email_id == email_record_id,
+                    MailboxRecord.account_key == mailbox_key,
+                )
             )
             if record is None:
                 return None
@@ -287,14 +312,21 @@ class EmailRepository:
     ) -> uuid.UUID | None:
         now = utc_now()
         with self.session_factory.begin() as session:
+            run, record = self._require_run_email_scope(
+                session,
+                run_id,
+                email_record_id,
+            )
             # Lock the checkpoint while checking and changing its processing state.
             record = session.scalar(
                 select(EmailRecord)
                 .where(EmailRecord.id == email_record_id)
                 .with_for_update()
             )
-            if record is None:
-                raise RuntimeError("Email record disappeared before processing.")
+            if record is None or run.mailbox_id != record.mailbox_id:
+                raise RuntimeError(
+                    "Email record disappeared or belongs to another mailbox."
+                )
             if record.status == "processed":
                 return None
             if record.status == "processing":
@@ -328,13 +360,24 @@ class EmailRepository:
     ) -> None:
         now = utc_now()
         with self.session_factory.begin() as session:
+            run, record = self._require_run_email_scope(
+                session,
+                run_id,
+                email_record_id,
+            )
             record = session.scalar(
                 select(EmailRecord)
                 .where(EmailRecord.id == email_record_id)
                 .with_for_update()
             )
             attempt = session.get(ProcessingAttemptRecord, attempt_id)
-            if record is None or attempt is None or attempt.run_id != run_id:
+            if (
+                record is None
+                or attempt is None
+                or attempt.run_id != run_id
+                or attempt.email_id != email_record_id
+                or run.mailbox_id != record.mailbox_id
+            ):
                 raise RuntimeError("Processing state is missing or inconsistent.")
 
             existing = session.scalar(
@@ -407,9 +450,6 @@ class EmailRepository:
             record.updated_at = now
             attempt.status = "succeeded"
             attempt.finished_at = now
-            run = session.get(ProcessingRunRecord, run_id)
-            if run is None:
-                raise RuntimeError("Processing run disappeared before completion.")
             run.emails_succeeded += 1
 
 #claims an email record for a falied attempt.
@@ -422,10 +462,17 @@ class EmailRepository:
     ) -> None:
         now = utc_now()
         with self.session_factory.begin() as session:
-            record = session.get(EmailRecord, email_record_id)
+            run, record = self._require_run_email_scope(
+                session,
+                run_id,
+                email_record_id,
+            )
             attempt = session.get(ProcessingAttemptRecord, attempt_id)
-            run = session.get(ProcessingRunRecord, run_id)
-            if record is None or attempt is None or run is None:
+            if (
+                attempt is None
+                or attempt.run_id != run_id
+                or attempt.email_id != email_record_id
+            ):
                 raise RuntimeError("Processing state is missing while recording failure.")
             # Persist only the exception type; error messages may contain sensitive details.
             record.status = "failed"
@@ -518,12 +565,20 @@ def create_repository_from_env() -> EmailRepository:
     """Return the application repository backed by its SQLite database."""
     from app.db.session import get_session_factory
 
-    mailbox_key = os.getenv("MAILBOX_KEY", "default")
-    if not mailbox_key.strip():
-        raise RepositoryConfigurationError("MAILBOX_KEY must not be empty.")
     # Load database session configuration only when creating this repository.
     return EmailRepository(get_session_factory())
 
 
 def mailbox_key_from_env() -> str:
-    return os.getenv("MAILBOX_KEY", "default")
+    """Return a local mailbox key, never a shared fallback in authenticated mode."""
+    app_env = os.getenv("APP_ENV", "development").strip().lower()
+    auth_mode = os.getenv("AUTH_MODE", "development").strip().lower()
+    if app_env == "production" or auth_mode == "clerk":
+        raise RepositoryConfigurationError(
+            "A verified user identity is required for persistent report access."
+        )
+
+    mailbox_key = os.getenv("MAILBOX_KEY", "default")
+    if not mailbox_key.strip():
+        raise RepositoryConfigurationError("MAILBOX_KEY must not be empty.")
+    return mailbox_key

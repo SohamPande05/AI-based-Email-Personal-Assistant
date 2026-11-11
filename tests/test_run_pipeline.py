@@ -10,7 +10,11 @@ from sqlalchemy.orm import sessionmaker
 from app import run_pipeline
 from app.db.base import Base
 from app.db.models import ProcessingRunRecord
-from app.db.repository import EmailRepository
+from app.db.repository import (
+    EmailRepository,
+    RepositoryConfigurationError,
+    mailbox_key_from_env,
+)
 from app.models.analysis import EmailAnalysis
 from app.models.email import Email
 from app.services.ai_agent import EmailAnalysisError
@@ -48,7 +52,7 @@ def make_email() -> Email:
 def test_process_all_emails_reports_load_failure(monkeypatch):
     failure = EmailLoadError("Gmail retrieval failed.")
 
-    def fail_to_load(selected_date=None):
+    def fail_to_load(selected_date=None, **kwargs):
         raise failure
 
     monkeypatch.setattr(email_report, "load_emails", fail_to_load)
@@ -59,10 +63,34 @@ def test_process_all_emails_reports_load_failure(monkeypatch):
     assert exc_info.value.__cause__ is failure
 
 
+def test_report_without_verified_owner_fails_before_loading_in_clerk_mode(
+    monkeypatch,
+):
+    load_calls = []
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("AUTH_MODE", "clerk")
+    monkeypatch.setattr(email_report, "mailbox_key_from_env", mailbox_key_from_env)
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda **kwargs: load_calls.append(kwargs),
+    )
+
+    with pytest.raises(email_report.ReportWorkflowError) as exc_info:
+        asyncio.run(email_report.generate_report())
+
+    assert isinstance(exc_info.value.__cause__, RepositoryConfigurationError)
+    assert load_calls == []
+
+
 def test_process_all_emails_reports_analysis_failure(monkeypatch):
     email = make_email()
     failure = EmailAnalysisError("model unavailable")
-    monkeypatch.setattr(email_report, "load_emails", lambda selected_date=None: [email])
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None, **kwargs: [email],
+    )
 
     async def fail_to_analyze(email):
         assert email.id == "email-1"
@@ -92,7 +120,7 @@ def test_process_all_emails_reuses_persisted_analysis(monkeypatch):
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None: [email],
+        lambda selected_date=None, **kwargs: [email],
     )
 
     async def analyze(source_email):
@@ -118,7 +146,11 @@ def test_process_all_emails_reports_report_generation_failure(monkeypatch):
         priority="low",
     )
     failure = ValueError("invalid report data")
-    monkeypatch.setattr(email_report, "load_emails", lambda selected_date=None: [email])
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None, **kwargs: [email],
+    )
 
     async def analyze(email):
         assert email.id == "email-1"
@@ -147,7 +179,7 @@ def test_process_all_emails_preserves_original_if_failure_recording_fails(
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None: [email],
+        lambda selected_date=None, **kwargs: [email],
     )
     monkeypatch.setattr(
         email_report,
@@ -185,7 +217,7 @@ def test_run_finalization_failure_does_not_replace_analysis_failure(monkeypatch)
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None: [email],
+        lambda selected_date=None, **kwargs: [email],
     )
     monkeypatch.setattr(
         email_report,

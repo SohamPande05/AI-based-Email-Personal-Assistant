@@ -6,14 +6,30 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import date
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
+from pydantic import SecretStr
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.responses import Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.authentication import ClerkTokenVerifier, get_report_subject
 from app.logging_config import configure_logging
 from app.services.ai_agent import (
     EmailAnalysisRuntime,
     open_email_analysis_runtime,
 )
+from app.services.clerk_gmail import (
+    ClerkGoogleAccountClient,
+    ClerkGoogleAccountConfigurationError,
+    ClerkGoogleAccountError,
+    ClerkGoogleAccountUnavailable,
+    GoogleAuthorizationRevoked,
+    GmailScopeNotGranted,
+    GoogleAccountNotConnected,
+    GMAIL_READONLY_SCOPE,
+)
+from app.settings import AuthSettings, ClerkBackendSettings
 from app.workflows import email_report
 
 
@@ -23,12 +39,28 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
-    async with open_email_analysis_runtime() as runtime:
-        application.state.email_analysis_runtime = runtime
-        try:
-            yield
-        finally:
-            del application.state.email_analysis_runtime
+    auth_settings = AuthSettings()
+    application.state.auth_settings = auth_settings
+    if auth_settings.auth_mode == "clerk":
+        application.state.clerk_token_verifier = ClerkTokenVerifier(auth_settings)
+        backend_settings = ClerkBackendSettings()  # type: ignore[call-arg]
+        application.state.clerk_google_account_client = ClerkGoogleAccountClient(
+            backend_settings.clerk_secret_key
+        )
+
+    try:
+        async with open_email_analysis_runtime() as runtime:
+            application.state.email_analysis_runtime = runtime
+            try:
+                yield
+            finally:
+                del application.state.email_analysis_runtime
+    finally:
+        if hasattr(application.state, "clerk_token_verifier"):
+            del application.state.clerk_token_verifier
+        if hasattr(application.state, "clerk_google_account_client"):
+            del application.state.clerk_google_account_client
+        del application.state.auth_settings
 
 
 app = FastAPI(
@@ -38,16 +70,218 @@ app = FastAPI(
 )
 
 
+class RuntimeTrustedHostMiddleware:
+    """Apply the validated host allowlist loaded by the application lifespan."""
+
+    def __init__(self, application: ASGIApp) -> None:
+        self.application = application
+
+    async def __call__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        if scope["type"] not in {"http", "websocket"}:
+            await self.application(scope, receive, send)
+            return
+
+        application = scope.get("app")
+        settings: AuthSettings | None = getattr(
+            getattr(application, "state", None),
+            "auth_settings",
+            None,
+        )
+        if settings is None:
+            response = Response(
+                "Application security configuration is unavailable.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+            await response(scope, receive, send)
+            return
+
+        middleware = TrustedHostMiddleware(
+            self.application,
+            allowed_hosts=settings.effective_api_trusted_hosts,
+        )
+        await middleware(scope, receive, send)
+
+
+app.add_middleware(RuntimeTrustedHostMiddleware)
+
+
 @app.get("/")
 def root():
     return {"message": "AI Email Personal Assistant API is running"}
 
 
+def _require_clerk_subject(subject: str | None) -> str:
+    if subject is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Gmail account management is available only in Clerk mode.",
+        )
+    return subject
+
+
+def _get_clerk_google_account_client(request: Request) -> ClerkGoogleAccountClient:
+    client: ClerkGoogleAccountClient | None = getattr(
+        request.app.state,
+        "clerk_google_account_client",
+        None,
+    )
+    if client is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gmail authorization is not configured.",
+        )
+    return client
+
+
+async def _report_gmail_credentials(
+    request: Request,
+    subject: str | None,
+) -> tuple[SecretStr | None, bool]:
+    settings: AuthSettings = request.app.state.auth_settings
+    if settings.auth_mode == "development":
+        return None, settings.gmail_local_oauth_enabled
+
+    user_id = _require_clerk_subject(subject)
+    client = _get_clerk_google_account_client(request)
+    try:
+        credential = await client.get_google_credential(user_id)
+    except GoogleAuthorizationRevoked as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Google authorization has expired or was revoked. Reconnect Gmail.",
+        ) from exc
+    except GoogleAccountNotConnected as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Connect a Google account before generating a report.",
+        ) from exc
+    except GmailScopeNotGranted as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Reconnect Google and grant Gmail read access.",
+        ) from exc
+    except ClerkGoogleAccountConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gmail authorization is not configured correctly.",
+        ) from exc
+    except ClerkGoogleAccountUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gmail authorization provider is temporarily unavailable.",
+        ) from exc
+    except ClerkGoogleAccountError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Gmail authorization could not be retrieved.",
+        ) from exc
+
+    return credential.access_token, False
+
+
+@app.get(
+    "/gmail/authorization",
+)
+async def gmail_authorization_status(
+    request: Request,
+    subject: str | None = Depends(get_report_subject),
+):
+    """Return Gmail connection status without returning its access token."""
+    user_id = _require_clerk_subject(subject)
+    client = _get_clerk_google_account_client(request)
+    try:
+        credential = await client.get_google_credential(user_id)
+    except GoogleAuthorizationRevoked:
+        return {
+            "connected": False,
+            "requires_reconnect": True,
+            "granted_scopes": [],
+            "required_scopes": [GMAIL_READONLY_SCOPE],
+        }
+    except GoogleAccountNotConnected:
+        return {
+            "connected": False,
+            "requires_reconnect": False,
+            "granted_scopes": [],
+            "required_scopes": [GMAIL_READONLY_SCOPE],
+        }
+    except GmailScopeNotGranted as exc:
+        return {
+            "connected": False,
+            "requires_reconnect": True,
+            "granted_scopes": list(exc.scopes),
+            "required_scopes": [GMAIL_READONLY_SCOPE],
+        }
+    except ClerkGoogleAccountConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gmail authorization is not configured correctly.",
+        ) from exc
+    except ClerkGoogleAccountUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gmail authorization provider is temporarily unavailable.",
+        ) from exc
+    except ClerkGoogleAccountError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Gmail authorization status could not be retrieved.",
+        ) from exc
+
+    return {
+        "connected": True,
+        "requires_reconnect": False,
+        "granted_scopes": list(credential.scopes),
+        "required_scopes": [GMAIL_READONLY_SCOPE],
+    }
+
+
+@app.delete(
+    "/gmail/authorization",
+)
+async def disconnect_gmail_account(
+    request: Request,
+    subject: str | None = Depends(get_report_subject),
+):
+    """Disconnect the caller's linked Google account through Clerk."""
+    user_id = _require_clerk_subject(subject)
+    client = _get_clerk_google_account_client(request)
+    try:
+        disconnected = await client.disconnect_google_account(user_id)
+    except ClerkGoogleAccountConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gmail authorization is not configured correctly.",
+        ) from exc
+    except ClerkGoogleAccountUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gmail authorization provider is temporarily unavailable.",
+        ) from exc
+    except ClerkGoogleAccountError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Gmail account could not be disconnected.",
+        ) from exc
+    return {"disconnected": disconnected}
+
+
 @app.get("/daily-report")
 async def daily_report(
+    request: Request,
     selected_date: date | None = Query(default=None, alias="date"),
+    subject: str | None = Depends(get_report_subject),
 ):
     """Process source emails for an optional UTC date and return a full report."""
+    access_token, allow_local_oauth = await _report_gmail_credentials(
+        request,
+        subject,
+    )
     try:
         runtime: EmailAnalysisRuntime | None = getattr(
             app.state,
@@ -55,10 +289,18 @@ async def daily_report(
             None,
         )
         if runtime is None:
-            return await email_report.generate_report(selected_date)
+            return await email_report.generate_report(
+                selected_date,
+                gmail_access_token=access_token,
+                allow_local_gmail_oauth=allow_local_oauth,
+                owner_subject=subject,
+            )
         return await email_report.generate_report(
             selected_date,
             analysis_runtime=runtime,
+            gmail_access_token=access_token,
+            allow_local_gmail_oauth=allow_local_oauth,
+            owner_subject=subject,
         )
     except email_report.ReportWorkflowError as exc:
         logger.error(
@@ -86,7 +328,13 @@ def format_sse(data: dict) -> str:
     return f"data: {json.dumps(data, default=str)}\n\n"
 
 
-async def daily_report_event_stream(selected_date: date | None = None):
+async def daily_report_event_stream(
+    selected_date: date | None = None,
+    *,
+    gmail_access_token: SecretStr | None = None,
+    allow_local_gmail_oauth: bool = False,
+    owner_subject: str | None = None,
+):
     """Translate typed workflow events into the existing SSE response contract."""
     try:
         runtime: EmailAnalysisRuntime | None = getattr(
@@ -95,11 +343,19 @@ async def daily_report_event_stream(selected_date: date | None = None):
             None,
         )
         if runtime is None:
-            events = email_report.stream_report_events(selected_date)
+            events = email_report.stream_report_events(
+                selected_date,
+                gmail_access_token=gmail_access_token,
+                allow_local_gmail_oauth=allow_local_gmail_oauth,
+                owner_subject=owner_subject,
+            )
         else:
             events = email_report.stream_report_events(
                 selected_date,
                 analysis_runtime=runtime,
+                gmail_access_token=gmail_access_token,
+                allow_local_gmail_oauth=allow_local_gmail_oauth,
+                owner_subject=owner_subject,
             )
         async for event in events:
             if isinstance(event, email_report.WorkflowStarted):
@@ -164,13 +420,26 @@ async def daily_report_event_stream(selected_date: date | None = None):
         })
 
 
-@app.get("/daily-report/stream")
+@app.get(
+    "/daily-report/stream",
+)
 async def stream_daily_report(
+    request: Request,
     selected_date: date | None = Query(default=None, alias="date"),
+    subject: str | None = Depends(get_report_subject),
 ):
     """Expose the report event generator as an SSE HTTP response."""
+    access_token, allow_local_oauth = await _report_gmail_credentials(
+        request,
+        subject,
+    )
     return StreamingResponse(
-        daily_report_event_stream(selected_date),
+        daily_report_event_stream(
+            selected_date,
+            gmail_access_token=access_token,
+            allow_local_gmail_oauth=allow_local_oauth,
+            owner_subject=subject,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

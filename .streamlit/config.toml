@@ -1,0 +1,11 @@
+[client]
+showErrorDetails = "none"
+
+[server]
+enableCORS = true
+corsAllowedOrigins = []
+allowedHosts = []
+enableXsrfProtection = true
+xsrfCookieSameSite = "lax"
+enableStaticServing = false
+enableWebsocketCompression = false

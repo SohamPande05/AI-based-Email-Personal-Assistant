@@ -102,13 +102,15 @@ def test_open_email_analysis_runtime_closes_its_client_and_reuses_it(monkeypatch
         _env_file=None,
     )
 
+    class FakeHttpxClient:
+        async def aclose(self):
+            lifecycle.append(("closed",))
+
     class FakeOllamaClient:
         def __init__(self, **kwargs):
             ollama_clients.append(self)
             lifecycle.append(("created", kwargs))
-
-        async def close(self):
-            lifecycle.append(("closed",))
+            self._client = FakeHttpxClient()
 
     connectors = []
 

@@ -9,6 +9,7 @@ from app.services.ai_agent import (
     EmailAnalysisRuntime,
     open_email_analysis_runtime,
 )
+from app.settings import AuthSettings
 from app.workflows import email_report
 from app.workflows.email_report import ReportWorkflowError, generate_report
 
@@ -25,10 +26,20 @@ async def process_all_emails(
     analysis_runtime: EmailAnalysisRuntime | None = None,
 ) -> DailyReport:
     """Run the same fail-fast application workflow used by the JSON API."""
+    settings = AuthSettings()
+    allow_local_gmail_oauth = (
+        settings.auth_mode == "development"
+        and settings.gmail_local_oauth_enabled
+    )
     try:
         if analysis_runtime is not None:
-            return await generate_report(analysis_runtime=analysis_runtime)
-        return await generate_report()
+            return await generate_report(
+                analysis_runtime=analysis_runtime,
+                allow_local_gmail_oauth=allow_local_gmail_oauth,
+            )
+        return await generate_report(
+            allow_local_gmail_oauth=allow_local_gmail_oauth,
+        )
     except ReportWorkflowError as exc:
         raise PipelineError(
             f"Failed during {exc.stage}."

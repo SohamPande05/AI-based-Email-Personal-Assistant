@@ -5,6 +5,7 @@ import pytest
 from datetime import datetime, timezone
 from google.auth.exceptions import GoogleAuthError
 from googleapiclient.errors import HttpError
+from pydantic import SecretStr
 
 from app.services import gmail_client
 from app.services.gmail_client import GmailClientError
@@ -61,6 +62,7 @@ class FakeMessages:
     def get(self, *, userId, id, format):
         assert userId == "me"
         assert format == "full"
+        assert self.message_requests is not None
         return self.message_requests[id]
 
 
@@ -75,15 +77,23 @@ class FakeService:
         return self._messages
 
 
+def enable_local_oauth(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("AUTH_MODE", "development")
+    monkeypatch.setenv("GMAIL_LOCAL_OAUTH_ENABLED", "true")
+
+
 def test_get_gmail_service_reports_missing_credentials(monkeypatch, tmp_path):
+    enable_local_oauth(monkeypatch)
     monkeypatch.setattr(gmail_client, "TOKEN_FILE", tmp_path / "token.json")
     monkeypatch.setattr(gmail_client, "CREDENTIALS_FILE", tmp_path / "credentials.json")
 
     with pytest.raises(GmailClientError, match="credentials.json"):
-        gmail_client.get_gmail_service()
+        gmail_client.get_gmail_service(allow_local_oauth=True)
 
 
 def test_get_gmail_service_reports_invalid_saved_token(monkeypatch, tmp_path):
+    enable_local_oauth(monkeypatch)
     token_path = tmp_path / "token.json"
     token_path.write_text("invalid", encoding="utf-8")
     monkeypatch.setattr(gmail_client, "TOKEN_FILE", token_path)
@@ -101,15 +111,16 @@ def test_get_gmail_service_reports_invalid_saved_token(monkeypatch, tmp_path):
     )
 
     with pytest.raises(GmailClientError, match="saved Gmail token") as exc_info:
-        gmail_client.get_gmail_service()
+        gmail_client.get_gmail_service(allow_local_oauth=True)
 
     assert isinstance(exc_info.value.__cause__, ValueError)
 
 
 def test_get_gmail_service_reports_expired_credentials(monkeypatch, tmp_path):
+    enable_local_oauth(monkeypatch)
     class ExpiredCredentials:
         expired = True
-        refresh_token = "refresh-token"
+        refresh_token = "dummy"
         valid = False
 
         def refresh(self, request):
@@ -132,9 +143,79 @@ def test_get_gmail_service_reports_expired_credentials(monkeypatch, tmp_path):
     )
 
     with pytest.raises(GmailClientError, match="refresh Gmail authorization") as exc_info:
-        gmail_client.get_gmail_service()
+        gmail_client.get_gmail_service(allow_local_oauth=True)
 
     assert isinstance(exc_info.value.__cause__, GoogleAuthError)
+
+
+def test_get_gmail_service_uses_only_transient_clerk_access_token(
+    monkeypatch,
+    tmp_path,
+):
+    token_file = tmp_path / "token.json"
+    token_file.write_text("shared-token-must-not-be-read", encoding="utf-8")
+    monkeypatch.setattr(gmail_client, "TOKEN_FILE", token_file)
+    monkeypatch.setattr(
+        gmail_client.Credentials,
+        "from_authorized_user_file",
+        lambda *args, **kwargs: pytest.fail(
+            "shared token file must not be read"
+        ),
+    )
+    observed = {}
+
+    def fake_build(service_name, version, *, credentials):
+        assert credentials.valid
+        assert credentials.refresh_token is None
+        observed.update(
+            service_name=service_name,
+            version=version,
+            token=credentials.token,
+            scopes=credentials.scopes,
+        )
+        return "gmail-service"
+
+    monkeypatch.setattr(gmail_client, "build", fake_build)
+
+    service = gmail_client.get_gmail_service(
+        access_token=SecretStr("clerk-user-access-token")
+    )
+
+    assert service == "gmail-service"
+    assert observed == {
+        "service_name": "gmail",
+        "version": "v1",
+        "token": "clerk-user-access-token",
+        "scopes": gmail_client.SCOPES,
+    }
+    assert token_file.read_text(encoding="utf-8") == (
+        "shared-token-must-not-be-read"
+    )
+
+
+def test_get_gmail_service_disables_local_oauth_by_default(monkeypatch):
+    monkeypatch.delenv("GMAIL_LOCAL_OAUTH_ENABLED", raising=False)
+    token_file = type(
+        "UnexpectedTokenFile",
+        (),
+        {
+            "exists": staticmethod(
+                lambda: pytest.fail("shared token file must not be checked")
+            )
+        },
+    )
+    monkeypatch.setattr(gmail_client, "TOKEN_FILE", token_file())
+
+    with pytest.raises(GmailClientError, match="Local OAuth is disabled"):
+        gmail_client.get_gmail_service()
+
+
+def test_get_gmail_service_rejects_local_oauth_without_explicit_setting(
+    monkeypatch,
+):
+    monkeypatch.delenv("GMAIL_LOCAL_OAUTH_ENABLED", raising=False)
+    with pytest.raises(GmailClientError, match="GMAIL_LOCAL_OAUTH_ENABLED=true"):
+        gmail_client.get_gmail_service(allow_local_oauth=True)
 
 
 def test_fetch_emails_wraps_gmail_api_failures(monkeypatch):

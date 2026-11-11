@@ -6,7 +6,22 @@ from collections.abc import Iterable
 from datetime import datetime
 import requests
 import streamlit as st
+from streamlit import config as streamlit_config
+from streamlit.errors import StreamlitSecretNotFoundError
+from UI.auth import (
+    StreamlitAuthError,
+    StreamlitSessionExpired,
+    build_account_portal_url,
+    clear_report_state,
+    disconnect_gmail_account,
+    fetch_gmail_authorization_status,
+    get_oidc_id_token,
+    report_api_headers,
+    validate_oidc_auth_configuration,
+    validate_streamlit_deployment_security,
+)
 from app.logging_config import configure_logging
+from app.settings import AuthSettings
 from app.services.sse_protocol import validate_sse_event
 
 configure_logging()
@@ -15,7 +30,6 @@ configure_logging()
 # =========================================================
 # Configuration
 # =========================================================
-API_URL = "http://127.0.0.1:8000/daily-report/stream"
 CONNECT_TIMEOUT = 10
 
 WHITE = "#FFFFFF"
@@ -28,6 +42,222 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+auth_settings = AuthSettings()
+API_BASE_URL = str(auth_settings.api_base_url).rstrip("/")
+API_URL = f"{API_BASE_URL}/daily-report/stream"
+api_id_token = None
+if auth_settings.app_env == "production":
+    try:
+        auth_secrets = st.secrets["auth"]
+        oidc_redirect_uri = auth_secrets.get("redirect_uri")
+        oidc_cookie_secret = auth_secrets.get("cookie_secret")
+    except (StreamlitSecretNotFoundError, KeyError):
+        oidc_redirect_uri = None
+        oidc_cookie_secret = None
+
+    public_url = auth_settings.clerk_streamlit_return_url
+    if public_url is None:
+        st.error("Production Clerk return URL is not configured.")
+        st.stop()
+    try:
+        validate_streamlit_deployment_security(
+            public_origin=str(public_url).rstrip("/"),
+            allowed_origins=streamlit_config.get_option(
+                "server.corsAllowedOrigins"
+            ),
+            allowed_hosts=streamlit_config.get_option("server.allowedHosts"),
+            redirect_uri=oidc_redirect_uri,
+            cookie_secret=oidc_cookie_secret,
+        )
+    except StreamlitAuthError as exc:
+        st.error(f"Production Streamlit security configuration is invalid: {exc}")
+        st.stop()
+
+if auth_settings.auth_mode == "clerk":
+    try:
+        validate_oidc_auth_configuration(st.secrets["auth"])
+    except (StreamlitSecretNotFoundError, KeyError, StreamlitAuthError) as exc:
+        message = (
+            str(exc)
+            if isinstance(exc, StreamlitAuthError)
+            else (
+                "Streamlit OIDC secrets are missing. Copy "
+                ".streamlit/secrets.toml.example to .streamlit/secrets.toml."
+            )
+        )
+        st.error(message)
+        st.stop()
+
+    if not st.user.is_logged_in:
+        st.markdown(
+            """
+            <style>
+            [data-testid="stAppViewContainer"], .stApp {
+              background:
+                radial-gradient(ellipse at 82% 18%, rgba(59, 130, 246, .17), transparent 38%),
+                radial-gradient(ellipse at 10% 85%, rgba(20, 184, 166, .10), transparent 35%),
+                #0b1220;
+            }
+            [data-testid="stHeader"] { background: transparent; }
+            .block-container { max-width: 1180px; padding-top: 2rem; }
+            .login-brand {
+              display: flex; align-items: center; gap: .75rem;
+              color: #f8fafc; font-size: .95rem; font-weight: 700;
+              letter-spacing: .01em; margin-bottom: 4.5rem;
+            }
+            .login-brand-mark {
+              display: grid; place-items: center; width: 2.5rem; height: 2.5rem;
+              border: 1px solid rgba(148, 163, 184, .24); border-radius: 12px;
+              background: rgba(30, 41, 59, .8); font-size: 1.15rem;
+            }
+            .login-eyebrow {
+              color: #7dd3c7; font-size: .74rem; font-weight: 750;
+              letter-spacing: .16em; text-transform: uppercase; margin-bottom: 1rem;
+            }
+            .login-title {
+              color: #f8fafc; font-size: clamp(2.6rem, 5vw, 4.4rem);
+              font-weight: 760; letter-spacing: -.055em; line-height: 1.04;
+              max-width: 650px; margin: 0 0 1.15rem;
+            }
+            .login-tagline {
+              color: #b8c5d6; font-size: 1.2rem; line-height: 1.6;
+              max-width: 620px; margin-bottom: 1rem;
+            }
+            .login-summary {
+              color: #8fa1b8; font-size: 1rem; line-height: 1.75;
+              max-width: 620px; margin-bottom: 2rem;
+            }
+            .login-feature-list {
+              display: flex; flex-wrap: wrap; gap: .65rem;
+              padding: 0; margin: 0; list-style: none;
+            }
+            .login-feature-list li {
+              color: #d7e1ed; border: 1px solid rgba(148, 163, 184, .2);
+              background: rgba(15, 23, 42, .62); border-radius: 999px;
+              padding: .5rem .85rem; font-size: .82rem;
+            }
+            .login-card {
+              border: 1px solid rgba(148, 163, 184, .2);
+              border-radius: 20px; padding: 1.65rem;
+              background: linear-gradient(145deg, rgba(22, 34, 52, .94), rgba(15, 23, 42, .94));
+              box-shadow: 0 24px 70px rgba(0, 0, 0, .24);
+            }
+            .login-card-label {
+              color: #7dd3c7; font-size: .72rem; font-weight: 750;
+              letter-spacing: .13em; text-transform: uppercase; margin-bottom: .65rem;
+            }
+            .login-card-title {
+              color: #f8fafc; font-size: 1.35rem; font-weight: 700;
+              letter-spacing: -.025em; margin-bottom: .55rem;
+            }
+            .login-card-copy {
+              color: #9eacc0; font-size: .9rem; line-height: 1.6;
+              margin-bottom: 1.25rem;
+            }
+            .login-step {
+              display: flex; gap: .75rem; align-items: flex-start;
+              color: #d7e1ed; font-size: .88rem; line-height: 1.5;
+              margin: .9rem 0;
+            }
+            .login-step-number {
+              display: grid; place-items: center; flex: 0 0 1.55rem;
+              height: 1.55rem; border-radius: 50%; color: #a5f3e7;
+              background: rgba(45, 212, 191, .12); font-size: .75rem;
+              font-weight: 750;
+            }
+            .login-note {
+              color: #8393a8; font-size: .76rem; line-height: 1.55;
+              border-top: 1px solid rgba(148, 163, 184, .16);
+              margin-top: 1.35rem; padding-top: 1rem;
+            }
+            div.stButton > button[kind="primary"] {
+              min-height: 3rem; border-radius: 10px; font-weight: 700;
+              background: #0f9f8f; border-color: #0f9f8f;
+            }
+            div.stButton > button[kind="primary"]:hover {
+              background: #0d8c7e; border-color: #0d8c7e;
+            }
+            @media (max-width: 760px) {
+              .block-container { padding-top: 1.25rem; }
+              .login-brand { margin-bottom: 2.5rem; }
+              .login-title { font-size: 2.7rem; }
+              .login-card { margin-top: 1.5rem; }
+            }
+            </style>
+            <div class="login-brand">
+              <span class="login-brand-mark" aria-hidden="true">✉</span>
+              <span>Email Personal Assistant</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        hero_column, sign_in_column = st.columns([1.45, 0.9], gap="large")
+        with hero_column:
+            st.markdown(
+                """
+                <div class="login-eyebrow">Your inbox, thoughtfully organized</div>
+                <div class="login-title">Make space for the work that matters.</div>
+                <div class="login-tagline">
+                  A calmer inbox starts with a clearer plan.
+                </div>
+                <div class="login-summary">
+                  Email Personal Assistant reviews your messages and brings the
+                  important details together—priority emails, follow-up actions,
+                  deadlines, and upcoming events—in one focused daily report.
+                </div>
+                <ul class="login-feature-list">
+                  <li>Important messages</li>
+                  <li>Action items</li>
+                  <li>Deadlines &amp; events</li>
+                </ul>
+                """,
+                unsafe_allow_html=True,
+            )
+        with sign_in_column:
+            st.markdown(
+                """
+                <div class="login-card">
+                  <div class="login-card-label">Get started</div>
+                  <div class="login-card-title">Your day, at a glance</div>
+                  <div class="login-card-copy">
+                    Sign in to open your workspace. You can connect Gmail securely
+                    after signing in.
+                  </div>
+                  <div class="login-step">
+                    <span class="login-step-number">1</span>
+                    <span>Sign in with your Clerk account.</span>
+                  </div>
+                  <div class="login-step">
+                    <span class="login-step-number">2</span>
+                    <span>Connect your Google account to retrieve email.</span>
+                  </div>
+                  <div class="login-step">
+                    <span class="login-step-number">3</span>
+                    <span>Review a focused report of what needs attention.</span>
+                  </div>
+                  <div class="login-note">
+                    AI-generated insights can be imperfect. Verify important
+                    details in the original email.
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            if st.button("Sign in", type="primary", use_container_width=True):
+                st.login("clerk")
+        st.stop()
+
+    try:
+        api_id_token = get_oidc_id_token(st.user)
+    except StreamlitSessionExpired:
+        clear_report_state(st.session_state)
+        st.info("Your sign-in expired. Sign in again to continue.")
+        st.logout()
+        st.stop()
+    except StreamlitAuthError as exc:
+        st.error(f"Unable to authenticate with the API: {exc}")
+        st.stop()
 
 # =========================================================
 # Theme
@@ -270,7 +500,11 @@ def render_overview(
 # =========================================================
 # SSE stream — same endpoint and event contract
 # =========================================================
-def get_daily_report(overview_slot) -> dict:
+def get_daily_report(
+    overview_slot,
+    *,
+    id_token: str | None = None,
+) -> dict:
     progress = st.progress(0)
     status = st.empty()
     inbox_section = st.empty()
@@ -290,7 +524,7 @@ def get_daily_report(overview_slot) -> dict:
         API_URL,
         stream=True,
         timeout=(CONNECT_TIMEOUT, None),
-        headers={"Accept": "text/event-stream"},
+        headers=report_api_headers(id_token),
     ) as response:
         response.raise_for_status()
         response.encoding = "utf-8"
@@ -442,6 +676,69 @@ def get_daily_report(overview_slot) -> dict:
 with st.sidebar:
     st.markdown("## Email Command Center")
     st.caption("Your daily inbox briefing")
+    if auth_settings.auth_mode == "clerk":
+        st.caption("Signed in with Clerk")
+        try:
+            gmail_status = fetch_gmail_authorization_status(
+                API_BASE_URL,
+                api_id_token or "",
+            )
+        except requests.exceptions.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 401:
+                clear_report_state(st.session_state)
+                st.info("Your sign-in expired or is no longer valid. Sign in again.")
+                st.logout()
+                st.stop()
+            st.warning("Gmail connection status is temporarily unavailable.")
+        except (requests.exceptions.RequestException, StreamlitAuthError):
+            st.warning("Gmail connection status is temporarily unavailable.")
+        else:
+            if gmail_status["connected"]:
+                st.success("Gmail is connected.")
+                if st.button("Disconnect Gmail", use_container_width=True):
+                    try:
+                        disconnect_gmail_account(
+                            API_BASE_URL,
+                            api_id_token or "",
+                        )
+                    except requests.exceptions.HTTPError as exc:
+                        if exc.response is not None and exc.response.status_code == 401:
+                            clear_report_state(st.session_state)
+                            st.info(
+                                "Your sign-in expired or is no longer valid. "
+                                "Sign in again."
+                            )
+                            st.logout()
+                            st.stop()
+                        st.error("Gmail could not be disconnected.")
+                    except requests.exceptions.RequestException:
+                        st.error("Gmail could not be disconnected.")
+                    else:
+                        clear_report_state(st.session_state)
+                        st.rerun()
+            else:
+                st.warning(
+                    "Reconnect Google with Gmail read access."
+                    if gmail_status["requires_reconnect"]
+                    else "Connect a Google account to enable Gmail reports."
+                )
+                st.link_button(
+                    "Connect or reconnect Google",
+                    build_account_portal_url(
+                        str(auth_settings.clerk_user_profile_url),
+                        str(auth_settings.clerk_streamlit_return_url),
+                        [
+                            str(party)
+                            for party in auth_settings.clerk_authorized_parties
+                        ],
+                    ),
+                    use_container_width=True,
+                )
+            if st.button("Refresh Gmail connection status", use_container_width=True):
+                st.rerun()
+        if st.button("Sign out", use_container_width=True):
+            clear_report_state(st.session_state)
+            st.logout()
     st.divider()
     st.markdown("### Workspace")
     st.caption("Overview · Attention · Tasks · Schedule")
@@ -514,12 +811,24 @@ if "daily_report" not in st.session_state and "report_error" not in st.session_s
     # Streamlit reruns this script after interactions; reuse a saved report until refresh.
     try:
         with st.spinner("Connecting to the email processing pipeline…"):
-            st.session_state.daily_report = get_daily_report(overview_slot)
+            st.session_state.daily_report = get_daily_report(
+                overview_slot,
+                id_token=api_id_token,
+            )
     except requests.exceptions.ConnectionError:
         st.session_state.report_error = "Unable to connect to FastAPI. Make sure the backend is running at http://127.0.0.1:8000."
     except requests.exceptions.Timeout:
         st.session_state.report_error = "The connection timed out. Check the FastAPI and Ollama logs."
     except requests.exceptions.HTTPError as exc:
+        if (
+            api_id_token is not None
+            and exc.response is not None
+            and exc.response.status_code == 401
+        ):
+            clear_report_state(st.session_state)
+            st.info("Your sign-in expired or is no longer valid. Sign in again.")
+            st.logout()
+            st.stop()
         st.session_state.report_error = f"The backend returned an HTTP error: {exc}"
     except requests.exceptions.RequestException as exc:
         st.session_state.report_error = f"Could not connect to the backend: {exc}"

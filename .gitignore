@@ -64,3 +64,9 @@ output/
 credentials.json
 token.json
 client_secret*.json
+.streamlit/secrets.toml
+*.pem
+*.key
+*.p12
+*.pfx
+service-account*.json

@@ -44,27 +44,9 @@ defaults to `http://localhost:11434` and must be an HTTP(S) URL.
 Invalid values fail application startup or CLI initialization instead of
 silently falling back to defaults.
 
-The API and CLI each create one Ollama async client for their application run,
-reuse it across email analyses, and close it when the run ends. The Ollama
-connector and Microsoft Agent Framework `Agent` are created per analysis; only
-the underlying Ollama async client is shared. The connector accepts an injected
-Ollama `AsyncClient`, which lets the application configure the HTTP timeout and
-own its cleanup. This keeps connector and agent state isolated while reusing
-the async HTTP connection pool recommended by
-[HTTPX](https://www.python-httpx.org/async/).
-The connector documentation does not claim concurrent safety for shared
-connector or agent instances, so those objects are not cached; tests exercise
-overlapping analyses through the shared underlying client.
-
-The initial prototype used Gemini Flash's free tier, but 503
-service-unavailable errors during high load and 429 quota/credit exhaustion
-made analysis dependent on external availability and free-tier limits. We
-switched to local Llama 3.1:8B with Ollama for more reliable POC development,
-independence from hosted quotas, and local processing of email data.
-
-The pinned connector supports `agent-framework-core>=1.13,<2` and requires
-`ollama>=0.5.3,<0.5.4`. The project's core version is within that supported
-range, and `requirements.txt` pins the compatible Ollama client version.
+Ollama runs locally by default. If you configure a remote Ollama host, email
+content is sent to that host; use only a trusted endpoint. Dependencies are
+pinned in `requirements.txt`.
 
 In PowerShell, pull the configured model before starting the application:
 
@@ -113,38 +95,16 @@ with `alembic upgrade head`.
 
 ```text
 Email Personal Assistant POC/
-├── app/
-│   ├── __init__.py
-│   ├── main.py
-│   ├── run_pipeline.py
-│   ├── models/
-│   │   ├── __init__.py
-│   │   ├── analysis.py
-│   │   └── email.py
-│   ├── services/
-│   │   ├── __init__.py
-│   │   ├── ai_agent.py
-│   │   ├── date_resolution.py
-│   │   ├── email_processor.py
-│   │   ├── gmail_client.py
-│   │   └── report_generator.py
-│   └── workflows/
-│       └── __init__.py
-├── UI/
-│   └── streamlit_app.py
-├── data/
-│   └── sample_emails.json     # legacy sample data; not used by the pipeline
+├── app/                  # API, authentication, persistence, and workflows
+├── UI/                   # Streamlit dashboard
+├── data/                 # Local SQLite database and legacy sample data
+├── migrations/           # Alembic schema migrations
 ├── tests/
-│   ├── test_api.py
-│   ├── test_models.py
-│   └── test_report.py
+├── .streamlit/           # Streamlit config and safe secrets template
 ├── .gitignore
-├── README.md
-├── credentials.json        # required Gmail OAuth client credentials
-├── token.json              # generated after Gmail auth
+├── Readme.md
 ├── requirements.txt
-├── run.py
-└── .venv                   # local virtual environment
+└── run.py
 ```
 
 ## Workflow
@@ -169,7 +129,8 @@ Before running the project:
 
 - Python 3.10 or newer
 - Ollama installed and running locally
-- Google Cloud Gmail OAuth credentials for inbox access
+- Clerk Google OAuth configuration for per-user Gmail access in web mode
+- Google OAuth client credentials only if enabling direct local OAuth
 
 Ollama must be installed and running locally. See [AI model configuration](#ai-model-configuration)
 for the approved model and setup instructions.
@@ -189,7 +150,12 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 3. Configure Gmail credentials
+### 3. Optional: configure direct Gmail OAuth for local development
+
+The web app in Clerk mode uses the signed-in user's Google account connected
+through Clerk; it does not need these files. To use the separate
+interactive/local Gmail flow, explicitly enable it only in unauthenticated
+development:
 
 Place your Gmail OAuth client credentials in:
 
@@ -197,7 +163,17 @@ Place your Gmail OAuth client credentials in:
 credentials.json
 ```
 
-The first run will prompt for Google sign-in and generate a local `token.json` file.
+Set the following in `.env` before running the API or direct pipeline:
+
+```text
+APP_ENV=development
+AUTH_MODE=development
+GMAIL_LOCAL_OAUTH_ENABLED=true
+```
+
+The first local run prompts for Google sign-in and creates `token.json`.
+Local OAuth is disabled by default and startup/configuration rejects enabling
+it in Clerk or production mode.
 
 ## Run the Application
 
@@ -230,6 +206,72 @@ http://127.0.0.1:8000/docs
 python -m streamlit run UI/streamlit_app.py
 ```
 
+### Clerk authentication for web mode
+
+For Clerk mode, configure a Clerk OAuth application for OpenID Connect. Copy
+`.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`, replace the
+placeholder values, and register the redirect URI with the Clerk OAuth
+application. The client secret stays server-side; only the ID token is exposed
+to the Streamlit Python process. Never commit `.streamlit/secrets.toml`.
+
+Set `APP_ENV=production` and `AUTH_MODE=clerk` for both the Streamlit and
+FastAPI processes. Configure `CLERK_ISSUER` and `CLERK_JWKS_URL` from the
+Clerk discovery document, set `CLERK_AUDIENCE` to the Clerk OAuth application's
+client ID, and set `CLERK_AUTHORIZED_PARTIES` to the deployed app origins as a
+JSON array. Set `CLERK_SECRET_KEY` only in the FastAPI server environment.
+Set `API_BASE_URL` to the HTTPS API origin reachable from the Streamlit server,
+and set `API_TRUSTED_HOSTS` to a JSON array containing the exact hostnames sent
+in the FastAPI `Host` header (for example `["api.example.com"]`). Production
+startup fails if either setting is missing, if the API URL is not HTTPS, or if
+the host list contains a wildcard, port, or URL path.
+Set `CLERK_USER_PROFILE_URL` to the `/user` Account Portal URL shown in the
+Clerk Dashboard, and set `CLERK_STREAMLIT_RETURN_URL` to the Streamlit root
+URL; it must use one of the authorized-party origins. Register the deployed
+HTTPS Streamlit redirect URI with the Clerk OAuth application. Never commit
+`.streamlit/secrets.toml`.
+For local development only, an `http://localhost` Streamlit origin is allowed;
+production URLs must use HTTPS.
+
+In Clerk mode the dashboard requires sign-in, forwards the server-held ID token
+to FastAPI as a bearer token, and signs the user out if the token expires or
+FastAPI rejects it. Development mode keeps the existing unauthenticated local
+workflow.
+
+To enable Gmail, configure Clerk's Google social connection with the
+`https://www.googleapis.com/auth/gmail.readonly` scope and register Clerk's
+Google callback in the Google OAuth client. Users connect Google through the
+Clerk Account Portal. The API retrieves the signed-in user's current token from
+Clerk for each report request; the token is not returned to Streamlit or
+persisted by this application. Keep the Clerk backend key, OIDC client secret,
+and cookie secret in server-side secret stores. Google sign-up can be disabled
+in Clerk if Google is only for Gmail access.
+
+### Production transport and browser security
+
+For a public deployment, use HTTPS and expose only the Streamlit UI publicly.
+Keep the API private behind a trusted proxy, set `API_BASE_URL` to its HTTPS
+origin, and set `API_TRUSTED_HOSTS` to its exact hostnames. The API uses bearer
+tokens for server-to-server calls; do not enable wildcard CORS or cookie-based
+API authentication.
+
+Configure Streamlit's CORS allowlist and allowed hosts for the exact public UI
+origin, while keeping CORS and XSRF protection enabled:
+
+```powershell
+$env:STREAMLIT_SERVER_CORS_ALLOWED_ORIGINS = "https://app.example.com"
+$env:STREAMLIT_SERVER_ENABLE_CORS = "true"
+$env:STREAMLIT_SERVER_ENABLE_XSRF_PROTECTION = "true"
+$env:STREAMLIT_SERVER_XSRF_COOKIE_SAME_SITE = "lax"
+$env:STREAMLIT_SERVER_ALLOWED_HOSTS = "app.example.com"
+```
+
+Use a persistent high-entropy `[auth].cookie_secret`, set the OIDC redirect URI
+to `<CLERK_STREAMLIT_RETURN_URL>/oauth2callback`, and register that URL with
+Clerk. Configure the TLS proxy to preserve WebSocket upgrades and protect
+authentication cookies with `Secure`; trust forwarded headers only from the
+proxy's known IP addresses. Verify callback, HTTPS, host validation, and cookie
+behavior in the deployed environment before allowing public access.
+
 ### Option 4: Run the report pipeline directly
 
 ```powershell
@@ -237,6 +279,9 @@ python -m app.run_pipeline
 ```
 
 This loads the configured emails and prints a daily summary in the terminal.
+Direct Gmail OAuth through this local pipeline also requires
+`GMAIL_LOCAL_OAUTH_ENABLED=true` with `APP_ENV=development` and
+`AUTH_MODE=development`.
 
 ## API Endpoints
 
@@ -244,6 +289,8 @@ The FastAPI service exposes the following routes:
 
 ```text
 GET /
+GET /gmail/authorization
+DELETE /gmail/authorization
 GET /daily-report
 GET /daily-report/stream
 ```
@@ -252,10 +299,12 @@ GET /daily-report/stream
 
 ## Reliability and failure handling
 
-The application fetches emails from Gmail. Gmail access requires the OAuth
-client file `credentials.json`; the first authorization creates `token.json`.
-Keep both files out of source control and reauthorize if the saved credentials
-can no longer be refreshed.
+Clerk-mode web requests use the authenticated user's transient access token;
+the application does not persist those tokens. The separate interactive local
+OAuth path requires `GMAIL_LOCAL_OAUTH_ENABLED=true` in development, uses
+`credentials.json`, and stores its local grant in `token.json`. Keep both files
+out of source control and reauthorize if local credentials can no longer be
+refreshed.
 
 - Email analyses are validated against the `EmailAnalysis` Pydantic model and
   checked to ensure the returned email ID matches the input.
@@ -275,13 +324,9 @@ can no longer be refreshed.
   request-level errors, not partial reports.
 - Both endpoints return a successful empty report when Gmail returns no
   messages. Each email is processed at most once per request.
-- Application logs record each analysis failure, successful analysis latency
-  and attempt count, Gmail retries, and successful report generation latency.
-- Logs are written to `logs/email_assistant.log` and also shown in the terminal.
-  The log file is append-only; the `logs/` directory is excluded from Git.
-  Application logs contain operational counts, durations, and error categories;
-  they do not include email subjects, message bodies, report content, credentials,
-  or exception messages.
+- Application logs record processing stages, counts, durations, and error
+  categories; they avoid email content, credentials, and unnecessary personal
+  data.
 
 Run the test suite with:
 
@@ -289,15 +334,16 @@ Run the test suite with:
 python -m pytest
 ```
 
-The opt-in email-analysis quality evaluation uses
+The opt-in email-analysis evaluation uses a small set in
 [`tests/fixtures/email_analysis_eval.json`](./tests/fixtures/email_analysis_eval.json)
 as a small golden set. It checks summary evidence, priority, expected action
 items and their deadlines, standalone deadlines and events, and normalized
 dates/times. Exact counts detect extractions beyond the expected set;
 case-specific forbidden terms catch known unsupported actions, dates, and
-events. It includes a quoted prompt-injection case and rejects its injected
-action, deadline, and event as extractions. The evaluation is skipped during
-normal test runs; set the opt-in flag after starting Ollama and pulling
+events. Cases cover independent requests, relative and explicit date-only
+deadlines, a timed event, an urgent outage, informational mail, a completed
+past action, and a quoted prompt-injection attempt. The evaluation is skipped
+during normal test runs; set the opt-in flag after starting Ollama and pulling
 `OLLAMA_MODEL`:
 
 ```powershell
@@ -305,12 +351,8 @@ $env:RUN_OLLAMA_EVAL = "1"
 python -m pytest tests/test_ollama_action_extraction.py tests/test_ollama_output_quality.py
 ```
 
-The evaluation uses semantic evidence groups rather than requiring exact
-wording, but it is a small regression set, not a statistical quality score or a
-proof that the model never hallucinates. A failing example identifies the field
-and missing, unexpected, or unsupported extraction for manual review. The
-prompt-injection case tests the configured local model; it does not replace
-security controls or establish resistance to all attacks.
+This is a regression check, not a statistical quality score or a guarantee
+against hallucinations or prompt injection.
 
 ## Persistent storage and deduplication
 
@@ -319,7 +361,7 @@ file is `data/email_assistant.db`; override this location with
 `SQLITE_DATABASE_PATH`. No database server or connection URL is required.
 
 Apply the schema migration once before starting the app, and set a stable key
-for the mailbox:
+for the mailbox in local development:
 
 ```powershell
 $env:SQLITE_DATABASE_PATH = "data/email_assistant.db"
@@ -328,8 +370,10 @@ $env:MAILBOX_KEY = "my-gmail-account"
 python run.py
 ```
 
-Use a distinct, stable `MAILBOX_KEY` for each Gmail account. Emails are
-deduplicated by `(mailbox, source message ID)`. The database stores sender,
+In local development, use a distinct, stable `MAILBOX_KEY` for each Gmail
+account. In Clerk mode, the application derives the mailbox key from the
+verified Clerk subject; do not set a shared production `MAILBOX_KEY`. Emails
+are deduplicated by `(mailbox, source message ID)`. The database stores sender,
 subject, received time, processing status, analysis, tasks, and run/attempt
 history; it does not store email bodies or raw error messages. Processed
 analyses are reused on later runs. Pending or failed emails can be processed
@@ -337,32 +381,30 @@ again, and checkpoints left in `processing` for more than ten minutes are
 recovered as pending.
 
 The initial migration is in `migrations/versions`. Back up the SQLite database
-file to preserve processing history. Database records do not yet have an
-automatic retention/deletion policy. The application does not automatically
-import records from a previous PostgreSQL database; export/import is needed if
-you have data there that you want to keep.
+file to preserve processing history. Database records do not have an automatic
+retention/deletion policy. Sign-out, Google disconnection, or deleting a Clerk
+account does not automatically erase previously persisted email metadata,
+analyses, or tasks. Before production, define and operationalize a retention
+period and a tested purge/backup procedure. The application does not store
+Clerk/Google credentials; protect the SQLite file and backups with deployment-
+managed access controls and encryption-at-rest.
+
 ## Gmail Inbox
 
-```powershell
-$env:GMAIL_MAX_RESULTS = "10"
-python run.py
-```
-
-Gmail is the application's only email source. The first run prompts for Google
-sign-in and saves a local `token.json` file. `GMAIL_MAX_RESULTS` controls the
-total message limit per run and defaults to 10; it must be a positive integer.
-Gmail requests pages of up to 5 messages, searches the Inbox, and excludes spam
-and trash. Archived messages are not included. For example, set
-`$env:GMAIL_MAX_RESULTS = "20"` to process up to 20 messages in a run. The
-legacy `data/sample_emails.json` file remains in the repository but is not
-loaded by any application pipeline.
+Clerk mode retrieves mail for the signed-in user's connected Google account.
+Direct local Gmail OAuth is optional and requires the development-only settings
+above. `GMAIL_MAX_RESULTS` defaults to 10 and must be a positive integer. Gmail
+retrieval searches the Inbox, excludes spam and trash, and does not include
+archived messages. Set `$env:GMAIL_MAX_RESULTS = "20"` to process up to 20
+messages in a run. The legacy `data/sample_emails.json` is not used by the
+active pipeline.
 
 Both report endpoints accept an optional UTC calendar date to process only
 messages received on that date:
 
 ```text
-/daily-report?date=2026-10-29
-/daily-report/stream?date=2026-10-29
+/daily-report?date=YYYY-MM-DD
+/daily-report/stream?date=YYYY-MM-DD
 ```
 
 When omitted, the endpoints process the selected source without a date filter.

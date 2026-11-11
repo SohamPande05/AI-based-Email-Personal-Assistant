@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from datetime import date
 
+from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.db.models import EmailRecord
@@ -133,6 +134,7 @@ class _RunContext:
     repository: EmailRepository | None
     run_id: uuid.UUID | None
     records: dict[str, EmailRecord]
+    mailbox_key: str
 
 
 @dataclass(frozen=True)
@@ -149,24 +151,59 @@ def _require_run_id(run_id: uuid.UUID | None) -> uuid.UUID:
     return run_id
 
 
-def _prepare_run(selected_date: date | None) -> _RunContext:
-    emails = load_emails(selected_date=selected_date)
+def _require_mailbox_key(mailbox_key: str | None) -> str:
+    if mailbox_key is None:
+        raise RuntimeError("Persistent processing requires a mailbox owner.")
+    return mailbox_key
+
+
+def _prepare_run(
+    selected_date: date | None,
+    *,
+    gmail_access_token: SecretStr | None,
+    allow_local_gmail_oauth: bool,
+    owner_subject: str | None,
+) -> _RunContext:
+    mailbox_key = (
+        _mailbox_key_for_subject(owner_subject)
+        if owner_subject is not None
+        else mailbox_key_from_env()
+    )
+    emails = load_emails(
+        selected_date=selected_date,
+        access_token=gmail_access_token,
+        allow_local_oauth=allow_local_gmail_oauth,
+    )
     repository = create_repository_from_env()
     if repository is None:
-        return _RunContext(emails, None, None, {})
+        return _RunContext(emails, None, None, {}, mailbox_key)
 
     # Collapse duplicate Gmail IDs before creating checkpoints for this run.
     emails = list({email.id: email for email in emails}.values())
-    run_id, records = repository.start_run(mailbox_key_from_env(), emails)
-    return _RunContext(emails, repository, run_id, records)
+    run_id, records = repository.start_run(mailbox_key, emails)
+    return _RunContext(emails, repository, run_id, records, mailbox_key)
+
+
+def _mailbox_key_for_subject(owner_subject: str) -> str:
+    if not owner_subject or owner_subject != owner_subject.strip():
+        raise RepositoryConfigurationError(
+            "A valid verified user identity is required for persistent report access."
+        )
+    mailbox_key = f"clerk:{owner_subject}"
+    if len(mailbox_key) > 255:
+        raise RepositoryConfigurationError(
+            "The verified user identity is too long for persistent report access."
+        )
+    return mailbox_key
 
 
 def _reuse_analysis(
     repository: EmailRepository,
     run_id: uuid.UUID,
     record: EmailRecord,
+    mailbox_key: str,
 ) -> EmailAnalysis:
-    analysis = repository.get_analysis(record.id)
+    analysis = repository.get_analysis(record.id, mailbox_key)
     if analysis is None:
         raise SavedAnalysisError("Processed email checkpoint has no saved analysis.")
     repository.record_cached_success(run_id)
@@ -224,7 +261,12 @@ async def _process_email(
     try:
         if record.status == "processed":
             return _EmailOutcome(
-                analysis=_reuse_analysis(repository, run_id, record),
+                analysis=_reuse_analysis(
+                    repository,
+                    run_id,
+                    record,
+                    _require_mailbox_key(context.mailbox_key),
+                ),
                 reused=True,
             )
 
@@ -232,7 +274,12 @@ async def _process_email(
         attempt_id = repository.mark_processing(run_id, record.id)
         if attempt_id is None:
             return _EmailOutcome(
-                analysis=_reuse_analysis(repository, run_id, record),
+                analysis=_reuse_analysis(
+                    repository,
+                    run_id,
+                    record,
+                    _require_mailbox_key(context.mailbox_key),
+                ),
                 reused=True,
             )
 
@@ -273,11 +320,19 @@ async def _analyze_email(
 async def _iter_report_events(
     selected_date: date | None,
     analysis_runtime: EmailAnalysisRuntime | None,
+    gmail_access_token: SecretStr | None,
+    allow_local_gmail_oauth: bool,
+    owner_subject: str | None,
 ) -> AsyncGenerator[WorkflowEvent, None]:
     request_start = time.perf_counter()
     load_start = time.perf_counter()
     try:
-        context = _prepare_run(selected_date)
+        context = _prepare_run(
+            selected_date,
+            gmail_access_token=gmail_access_token,
+            allow_local_gmail_oauth=allow_local_gmail_oauth,
+            owner_subject=owner_subject,
+        )
     except (
         EmailLoadError,
         GmailClientError,
@@ -394,9 +449,18 @@ async def generate_report(
     selected_date: date | None = None,
     *,
     analysis_runtime: EmailAnalysisRuntime | None = None,
+    gmail_access_token: SecretStr | None = None,
+    allow_local_gmail_oauth: bool = False,
+    owner_subject: str | None = None,
 ) -> DailyReport:
     """Generate a fail-fast report for API and CLI callers."""
-    events = _iter_report_events(selected_date, analysis_runtime)
+    events = _iter_report_events(
+        selected_date,
+        analysis_runtime,
+        gmail_access_token,
+        allow_local_gmail_oauth,
+        owner_subject,
+    )
     try:
         async for event in events:
             if isinstance(event, EmailFailed):
@@ -427,8 +491,17 @@ async def stream_report_events(
     selected_date: date | None = None,
     *,
     analysis_runtime: EmailAnalysisRuntime | None = None,
+    gmail_access_token: SecretStr | None = None,
+    allow_local_gmail_oauth: bool = False,
+    owner_subject: str | None = None,
 ) -> AsyncGenerator[WorkflowEvent, None]:
     """Yield typed progress and per-email results for streaming API callers."""
     # Streaming callers receive failures as events and may return partial reports.
-    async for event in _iter_report_events(selected_date, analysis_runtime):
+    async for event in _iter_report_events(
+        selected_date,
+        analysis_runtime,
+        gmail_access_token,
+        allow_local_gmail_oauth,
+        owner_subject,
+    ):
         yield event

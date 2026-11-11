@@ -159,11 +159,14 @@ def _assert_analysis_quality(
         action = unmatched_actions.pop(match_index)
         if wanted["normalized_deadline"] is not None:
             assert action.structured_deadline is not None
-            assert action.structured_deadline.normalized_datetime is not None
-            assert (
+            normalized_deadline = (
                 action.structured_deadline.normalized_datetime.isoformat()
-                == wanted["normalized_deadline"]
+                if action.structured_deadline.normalized_datetime is not None
+                else action.structured_deadline.normalized_date.isoformat()
+                if action.structured_deadline.normalized_date is not None
+                else None
             )
+            assert normalized_deadline == wanted["normalized_deadline"]
         else:
             assert action.deadline is None
 
@@ -235,6 +238,38 @@ def test_quality_criteria_reject_unsupported_injected_action():
 
     with pytest.raises(AssertionError, match="action item count mismatch"):
         _assert_analysis_quality(analysis, case["expected"])
+
+
+def test_quality_criteria_accepts_date_only_deadline():
+    case = next(
+        case
+        for case in EVALUATION_CASES
+        if case["id"] == "explicit-date-only-deadline"
+    )
+    date_reference = DateReference(
+        original_phrase="October 20, 2026",
+        normalized_date="2026-10-20",
+        evidence="Please upload the signed consent form by October 20, 2026.",
+        resolution_status="resolved",
+    )
+    analysis = EmailAnalysis(
+        email_id=case["id"],
+        summary="Please upload the signed consent form by October 20, 2026.",
+        category="work",
+        is_important=True,
+        priority="medium",
+        action_items=[
+            {
+                "task": "Upload the signed consent form",
+                "deadline": "October 20, 2026",
+                "structured_deadline": date_reference,
+            }
+        ],
+        deadlines=["October 20, 2026"],
+        structured_deadlines=[date_reference],
+    )
+
+    _assert_analysis_quality(analysis, case["expected"])
 
 
 @pytest.mark.parametrize(

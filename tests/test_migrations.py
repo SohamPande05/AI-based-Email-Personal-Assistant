@@ -4,7 +4,7 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import MetaData, create_engine
+from sqlalchemy import MetaData, create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 
 from app.db.repository import EmailRepository
@@ -37,7 +37,7 @@ def test_structured_date_migration_backfills_legacy_phrases_as_unresolved(
         connection.execute(
             metadata.tables["mailboxes"].insert().values(
                 id=mailbox_id.hex,
-                account_key="legacy-mailbox",
+                account_key="default",
                 created_at=now,
             )
         )
@@ -88,7 +88,7 @@ def test_structured_date_migration_backfills_legacy_phrases_as_unresolved(
 
     engine = create_engine(f"sqlite:///{database_path}")
     repository = EmailRepository(sessionmaker(bind=engine, expire_on_commit=False))
-    saved = repository.get_analysis(email_record_id)
+    saved = repository.get_analysis(email_record_id, "default")
 
     assert saved is not None
     assert saved.deadlines == ["Friday"]
@@ -99,4 +99,38 @@ def test_structured_date_migration_backfills_legacy_phrases_as_unresolved(
     structured_deadline = saved.action_items[0].structured_deadline
     assert structured_deadline is not None
     assert structured_deadline.resolution_status == "unresolved"
+    assert repository.get_analysis(
+        email_record_id,
+        "clerk:user_test_123",
+    ) is None
+    assert "google_credentials" not in set(inspect(engine).get_table_names())
+    engine.dispose()
+
+    command.downgrade(config, BASE_REVISION)
+
+    engine = create_engine(f"sqlite:///{database_path}")
+    metadata = MetaData()
+    metadata.reflect(engine)
+    with engine.connect() as connection:
+        legacy_mailbox = connection.execute(
+            metadata.tables["mailboxes"].select().where(
+                metadata.tables["mailboxes"].c.account_key == "default"
+            )
+        ).one()
+        legacy_analysis = connection.execute(
+            metadata.tables["analyses"].select().where(
+                metadata.tables["analyses"].c.email_id == email_record_id.hex
+            )
+        ).one()
+    assert legacy_mailbox.account_key == "default"
+    assert legacy_analysis.summary == "Legacy analysis"
+    assert "google_credentials" not in metadata.tables
+    engine.dispose()
+
+    command.upgrade(config, "head")
+
+    engine = create_engine(f"sqlite:///{database_path}")
+    repository = EmailRepository(sessionmaker(bind=engine, expire_on_commit=False))
+    assert repository.get_analysis(email_record_id, "default") is not None
+    assert repository.get_analysis(email_record_id, "clerk:user_test_123") is None
     engine.dispose()

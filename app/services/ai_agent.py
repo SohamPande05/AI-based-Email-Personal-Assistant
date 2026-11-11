@@ -56,8 +56,12 @@ class EmailAnalysisRuntime:
         return create_email_agent(connector)
 
 
-class _ClosableOllamaClient(Protocol):
-    async def close(self) -> None: ...
+class _ClosableHttpxClient(Protocol):
+    async def aclose(self) -> None: ...
+
+
+class _OllamaClientWithHttpxTransport(Protocol):
+    _client: _ClosableHttpxClient
 
 
 @asynccontextmanager
@@ -73,8 +77,12 @@ async def open_email_analysis_runtime(
     try:
         yield EmailAnalysisRuntime(ollama_client, settings)
     finally:
-        # ollama 0.5.3 implements close(), though its installed stub omits it.
-        await cast(_ClosableOllamaClient, ollama_client).close()
+        # Ollama 0.5.3 exposes no close method; close its owned HTTPX transport.
+        client_with_transport = cast(
+            _OllamaClientWithHttpxTransport,
+            ollama_client,
+        )
+        await client_with_transport._client.aclose()
 
 
 def create_email_agent(
