@@ -22,6 +22,7 @@ from UI.auth import (
     disconnect_gmail_account,
     fetch_gmail_authorization_status,
     get_oidc_id_token,
+    get_oidc_profile,
     report_api_headers,
     validate_oidc_auth_configuration,
     validate_streamlit_deployment_security,
@@ -78,6 +79,41 @@ def test_oidc_configuration_accepts_complete_local_settings():
             },
         }
     )
+
+
+@pytest.mark.parametrize(
+    ("user", "expected"),
+    [
+        (
+            SimpleNamespace(name="Ada Lovelace", email="ada@example.test"),
+            ("Ada Lovelace", "ada@example.test"),
+        ),
+        (
+            SimpleNamespace(
+                name=" ",
+                given_name="Ada",
+                family_name="Lovelace",
+                email=" ada@example.test ",
+            ),
+            ("Ada Lovelace", "ada@example.test"),
+        ),
+        (
+            SimpleNamespace(name=None, email=None),
+            (None, None),
+        ),
+        (
+            SimpleNamespace(
+                name=42,
+                given_name=object(),
+                family_name="Lovelace",
+                email=[],
+            ),
+            ("Lovelace", None),
+        ),
+    ],
+)
+def test_oidc_profile_uses_only_available_string_claims(user, expected):
+    assert get_oidc_profile(user) == expected
 
 
 def test_oidc_configuration_rejects_unfilled_example_values():

@@ -16,6 +16,30 @@ class StreamlitSessionExpired(StreamlitAuthError):
     """Raised when the current OIDC identity token has expired."""
 
 
+def get_oidc_profile(user: object) -> tuple[str | None, str | None]:
+    """Return optional display name and email claims from the OIDC user."""
+    name = getattr(user, "name", None)
+    if not isinstance(name, str) or not name.strip():
+        given_name = getattr(user, "given_name", None)
+        family_name = getattr(user, "family_name", None)
+        name_parts = [
+            value.strip()
+            for value in (given_name, family_name)
+            if isinstance(value, str) and value.strip()
+        ]
+        name = " ".join(name_parts) or None
+    else:
+        name = name.strip()
+
+    email = getattr(user, "email", None)
+    if not isinstance(email, str) or not email.strip():
+        email = None
+    else:
+        email = email.strip()
+
+    return name, email
+
+
 def validate_oidc_auth_configuration(auth_config: object) -> None:
     """Fail clearly when Streamlit OIDC secrets are missing or incomplete."""
     if not isinstance(auth_config, Mapping):

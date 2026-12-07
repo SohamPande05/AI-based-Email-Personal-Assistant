@@ -16,6 +16,7 @@ from UI.auth import (
     disconnect_gmail_account,
     fetch_gmail_authorization_status,
     get_oidc_id_token,
+    get_oidc_profile,
     report_api_headers,
     validate_oidc_auth_configuration,
     validate_streamlit_deployment_security,
@@ -262,10 +263,28 @@ if auth_settings.auth_mode == "clerk":
 # =========================================================
 # Theme
 # =========================================================
+report_processing = (
+    "daily_report" not in st.session_state
+    and "report_error" not in st.session_state
+)
+if report_processing:
+    st.session_state.report_in_progress = True
+else:
+    st.session_state.report_in_progress = False
+
 if "dark_mode" not in st.session_state:
     st.session_state.dark_mode = True
 
-dark_mode = st.sidebar.toggle("Dark mode", key="dark_mode")
+dark_mode = st.sidebar.toggle(
+    "Dark mode",
+    key="dark_mode",
+    disabled=st.session_state.report_in_progress,
+    help=(
+        "Theme changes are unavailable while the report is processing."
+        if st.session_state.report_in_progress
+        else None
+    ),
+)
 if dark_mode:
     theme = {
         "background": "#0D1117",
@@ -677,7 +696,24 @@ with st.sidebar:
     st.markdown("## Email Command Center")
     st.caption("Your daily inbox briefing")
     if auth_settings.auth_mode == "clerk":
-        st.caption("Signed in with Clerk")
+        profile_name, profile_email = get_oidc_profile(st.user)
+        st.markdown("### Profile")
+        with st.container(border=True):
+            st.markdown(f"**{escape(profile_name or 'Your account')}**")
+            st.caption(profile_email or "Signed in with Clerk")
+            st.link_button(
+                "Manage account",
+                build_account_portal_url(
+                    str(auth_settings.clerk_user_profile_url),
+                    str(auth_settings.clerk_streamlit_return_url),
+                    [
+                        str(party)
+                        for party in auth_settings.clerk_authorized_parties
+                    ],
+                ),
+                use_container_width=True,
+            )
+        st.markdown("### Gmail")
         try:
             gmail_status = fetch_gmail_authorization_status(
                 API_BASE_URL,
@@ -807,7 +843,7 @@ else:
 # =========================================================
 # Generate or reuse report
 # =========================================================
-if "daily_report" not in st.session_state and "report_error" not in st.session_state:
+if st.session_state.report_in_progress:
     # Streamlit reruns this script after interactions; reuse a saved report until refresh.
     try:
         with st.spinner("Connecting to the email processing pipeline…"):
@@ -834,6 +870,9 @@ if "daily_report" not in st.session_state and "report_error" not in st.session_s
         st.session_state.report_error = f"Could not connect to the backend: {exc}"
     except (ValueError, TypeError, AttributeError, RuntimeError) as exc:
         st.session_state.report_error = f"Could not generate the report: {exc}"
+    finally:
+        st.session_state.report_in_progress = False
+        st.rerun()
 
 if "report_error" in st.session_state:
     st.error(st.session_state.report_error)
