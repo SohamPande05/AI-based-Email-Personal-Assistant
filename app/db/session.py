@@ -6,14 +6,27 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine, URL
+from sqlalchemy.engine import Engine, URL, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 load_dotenv()
 
 # converts the configured path in a SQLite connection URL.
 def get_database_url() -> str:
-    """Return the SQLite URL for the configured or default database file."""
+    """Return the configured database URL or the local SQLite URL."""
+    configured_url = os.getenv("DATABASE_URL")
+    app_env = os.getenv("APP_ENV", "development").strip().lower()
+    if configured_url:
+        database_url = make_url(configured_url)
+        if database_url.get_backend_name() == "postgresql":
+            database_url = database_url.set(drivername="postgresql+psycopg")
+        if app_env == "production" and database_url.get_backend_name() != "postgresql":
+            raise ValueError("Production requires a PostgreSQL DATABASE_URL.")
+        return database_url.render_as_string(hide_password=False)
+
+    if app_env == "production":
+        raise ValueError("Production requires a PostgreSQL DATABASE_URL.")
+
     # Relative overrides are resolved from the project root, not the caller's directory.
     database_path = Path(
         os.getenv(

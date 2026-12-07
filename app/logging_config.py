@@ -1,6 +1,7 @@
 """Shared console and file logging configuration for the application."""
 
 import logging
+import os
 from pathlib import Path
 
 
@@ -10,11 +11,23 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
 def configure_logging() -> Path:
-    """Append application logs to disk while keeping them visible in the terminal."""
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    """Configure console logging and append a file log outside Vercel."""
     root_logger = logging.getLogger()
     root_logger.setLevel(min(root_logger.level or logging.WARNING, logging.INFO))
 
+    if os.getenv("VERCEL"):
+        if not any(
+            getattr(handler, "_email_assistant_console_handler", False)
+            for handler in root_logger.handlers
+        ):
+            console_handler = logging.StreamHandler()
+            console_handler.setFormatter(logging.Formatter(LOG_FORMAT))
+            setattr(console_handler, "_email_assistant_console_handler", True)
+            root_logger.addHandler(console_handler)
+        logging.getLogger(__name__).info("Application logging configured.")
+        return LOG_FILE
+
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     file_handler = next(
         (
             handler

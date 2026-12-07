@@ -1,7 +1,9 @@
 from datetime import date, datetime, timedelta, timezone
+import uuid
 
 import pytest
 from sqlalchemy import create_engine, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import sessionmaker
 
 from app.db.base import Base
@@ -81,6 +83,42 @@ def make_analysis(message_id: str) -> EmailAnalysis:
             )
         ],
     )
+
+
+def test_postgresql_upserts_compile_for_mailboxes_and_emails():
+    engine = create_engine("postgresql+psycopg://assistant:secret@localhost/app")
+    factory = sessionmaker(bind=engine)
+    repository = EmailRepository(factory)
+
+    with factory() as session:
+        mailbox_insert = repository._mailbox_insert(session, "mailbox-a")
+        email_insert = repository._insert_for_dialect(
+            session,
+            EmailRecord,
+        ).values(
+            mailbox_id=uuid.uuid4(),
+            source_message_id="gmail-message-1",
+            sender="sender@example.com",
+            subject="Subject",
+            received_at=datetime.now(timezone.utc),
+            status="pending",
+            attempt_count=0,
+        )
+        mailbox_statement = mailbox_insert.on_conflict_do_nothing(
+            index_elements=["account_key"]
+        )
+        email_statement = email_insert.on_conflict_do_update(
+            index_elements=["mailbox_id", "source_message_id"],
+            set_={"subject": "Updated subject"},
+        )
+
+    assert "ON CONFLICT" in str(
+        mailbox_statement.compile(dialect=postgresql.dialect())
+    )
+    assert "ON CONFLICT" in str(
+        email_statement.compile(dialect=postgresql.dialect())
+    )
+    engine.dispose()
 
 
 def test_start_run_deduplicates_message_ids(repository):

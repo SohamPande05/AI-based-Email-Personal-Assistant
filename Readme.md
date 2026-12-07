@@ -147,7 +147,7 @@ python -m venv .venv
 ### 2. Install dependencies
 
 ```powershell
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
 ### 3. Optional: configure direct Gmail OAuth for local development
@@ -272,6 +272,56 @@ authentication cookies with `Secure`; trust forwarded headers only from the
 proxy's known IP addresses. Verify callback, HTTPS, host validation, and cookie
 behavior in the deployed environment before allowing public access.
 
+### Deploy the FastAPI API on Vercel
+
+Vercel deploys the FastAPI application as Python Functions; it does not run the
+Streamlit server or the combined local supervisor in `run.py`. Deploy this
+repository root as the API project, then host `UI/streamlit_app.py` separately
+(for example, on Streamlit Community Cloud or another persistent Streamlit
+host). Set the UI host's `API_BASE_URL` to the Vercel API origin.
+
+Before deploying:
+
+1. Create a PostgreSQL database with a pooled connection URL and configure
+   `DATABASE_URL`. Production startup rejects SQLite because a Vercel function's
+   local filesystem is not persistent.
+2. Provide `OLLAMA_HOST` for a trusted, network-accessible remote Ollama server.
+   The default `localhost` value points inside the function and will not work.
+   Email content is sent to this Ollama endpoint for analysis.
+3. Set the Vercel project's Python version to 3.12 (the repository's
+   `.python-version` does this) and deploy from the repository root. Vercel
+   detects the FastAPI instance in `app/main.py`; `vercel.json` excludes local
+   data, UI, tests, and migration files from the function bundle.
+4. Apply migrations once, before the first production request. Run
+   `alembic upgrade head` from a trusted environment with the same
+   `DATABASE_URL`; do not run migrations from function startup.
+5. Add these Vercel environment variables for Production:
+
+   - `APP_ENV=production`
+   - `AUTH_MODE=clerk`
+   - `DATABASE_URL` (PostgreSQL pooled URL)
+   - `OLLAMA_HOST`, `OLLAMA_MODEL`, and `OLLAMA_TIMEOUT`
+   - `CLERK_SECRET_KEY`, `CLERK_ISSUER`, `CLERK_JWKS_URL`, and
+     `CLERK_AUDIENCE`
+   - `CLERK_AUTHORIZED_PARTIES` as a JSON array containing the Streamlit UI
+     origin(s)
+   - `CLERK_USER_PROFILE_URL` and `CLERK_STREAMLIT_RETURN_URL` for the
+     separately hosted Streamlit UI
+   - `API_BASE_URL` set to the Vercel API HTTPS origin and `API_TRUSTED_HOSTS`
+     as a JSON array containing its exact hostname(s)
+
+   Store secrets using Vercel's encrypted environment variables. Do not put
+   credentials in `vercel.json` or source control. Add the Streamlit UI's
+   `/oauth2callback` URL to the Clerk OIDC application's redirect URLs and
+   configure the UI's OIDC secret and cookie secret on its host.
+
+The report routes still require a valid Clerk bearer token; deploying on Vercel
+does not make them public. The API hostname must be included exactly in
+`API_TRUSTED_HOSTS`. Vercel function duration limits also apply to report
+generation and SSE streaming, so test with realistic mailbox sizes and model
+latency before launch. If a normal report can exceed the function limit, reduce
+the per-request email limit or host the API on a persistent service instead.
+
 ### Option 4: Run the report pipeline directly
 
 ```powershell
@@ -356,9 +406,10 @@ against hallucinations or prompt injection.
 
 ## Persistent storage and deduplication
 
-The application uses SQLite for persistent storage. By default, its database
-file is `data/email_assistant.db`; override this location with
-`SQLITE_DATABASE_PATH`. No database server or connection URL is required.
+The application uses SQLite locally by default. Its database file is
+`data/email_assistant.db`; override this location with `SQLITE_DATABASE_PATH`.
+For production, set `DATABASE_URL` to a PostgreSQL connection URL. The
+application uses PostgreSQL's native upsert support in production.
 
 Apply the schema migration once before starting the app, and set a stable key
 for the mailbox in local development:
@@ -381,7 +432,8 @@ again, and checkpoints left in `processing` for more than ten minutes are
 recovered as pending.
 
 The initial migration is in `migrations/versions`. Back up the SQLite database
-file to preserve processing history. Database records do not have an automatic
+file locally, or configure backups for the production PostgreSQL provider, to
+preserve processing history. Database records do not have an automatic
 retention/deletion policy. Sign-out, Google disconnection, or deleting a Clerk
 account does not automatically erase previously persisted email metadata,
 analyses, or tasks. Before production, define and operationalize a retention

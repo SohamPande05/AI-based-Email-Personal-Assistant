@@ -14,6 +14,7 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.authentication import ClerkTokenVerifier, get_report_subject
+from app.db.session import get_database_url
 from app.logging_config import configure_logging
 from app.services.ai_agent import (
     EmailAnalysisRuntime,
@@ -40,6 +41,8 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     auth_settings = AuthSettings()
+    if auth_settings.app_env == "production":
+        get_database_url()
     application.state.auth_settings = auth_settings
     if auth_settings.auth_mode == "clerk":
         application.state.clerk_token_verifier = ClerkTokenVerifier(auth_settings)

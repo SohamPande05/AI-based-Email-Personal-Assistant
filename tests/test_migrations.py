@@ -20,6 +20,7 @@ def test_structured_date_migration_backfills_legacy_phrases_as_unresolved(
 ):
     database_path = tmp_path / "legacy.db"
     monkeypatch.setenv("SQLITE_DATABASE_PATH", str(database_path))
+    monkeypatch.setenv("DATABASE_URL", "")
     config = Config(str(PROJECT_ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(PROJECT_ROOT / "migrations"))
     config.config_file_name = None

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
 from sqlalchemy import or_, select, update
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -200,7 +201,7 @@ class EmailRepository:
 
             for email in email_list:
                 # Refresh metadata without resetting processing status or history.
-                insert = sqlite_insert(EmailRecord).values(
+                insert = self._insert_for_dialect(session, EmailRecord).values(
                     **{
                         "mailbox_id": mailbox.id,
                         "source_message_id": email.id,
@@ -243,10 +244,22 @@ class EmailRepository:
             record_map = {record.source_message_id: record for record in records}
             return run.id, record_map
         
-# builds an SQLite insert statement for a mailbox
     @staticmethod
-    def _mailbox_insert(session: Session, mailbox_key: str):
-        return sqlite_insert(MailboxRecord).values(account_key=mailbox_key)
+    def _insert_for_dialect(session: Session, model):
+        dialect = session.get_bind().dialect.name
+        if dialect == "sqlite":
+            return sqlite_insert(model)
+        if dialect == "postgresql":
+            return postgresql_insert(model)
+        raise RepositoryConfigurationError(
+            f"Unsupported database dialect for persistence: {dialect}."
+        )
+
+    @classmethod
+    def _mailbox_insert(cls, session: Session, mailbox_key: str):
+        return cls._insert_for_dialect(session, MailboxRecord).values(
+            account_key=mailbox_key
+        )
 
 # looks up the saved analysis row only inside the caller's mailbox.
     def get_analysis(
@@ -562,7 +575,7 @@ class EmailRepository:
 
 
 def create_repository_from_env() -> EmailRepository:
-    """Return the application repository backed by its SQLite database."""
+    """Return the application repository backed by its configured database."""
     from app.db.session import get_session_factory
 
     # Load database session configuration only when creating this repository.
