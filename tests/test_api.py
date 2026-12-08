@@ -1,7 +1,7 @@
 '''Tests Pydantic email and analysis models for correct validation.'''
 import json
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -77,6 +77,8 @@ class StubGoogleAccountClient:
 
 @pytest.fixture(autouse=True)
 def isolated_sqlite_repository(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("AUTH_MODE", "development")
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -740,7 +742,7 @@ def test_daily_report_fails_fast_when_an_email_analysis_fails(monkeypatch, caplo
     assert response.json()["detail"] == (
         "Daily report could not be generated. Check the server logs."
     )
-    assert analyzed == ["email-1", "email-2"]
+    assert analyzed == ["email-1", "email-2", "email-3"]
     assert caplog.text.count("Failed while analyzing emails.") == 1
     assert "model unavailable" not in caplog.text
 
@@ -769,6 +771,91 @@ def test_daily_report_rejects_invalid_date():
     response = client.get("/daily-report?date=not-a-date")
 
     assert response.status_code == 422
+
+
+def test_daily_history_endpoints_return_saved_reports_for_the_owner():
+    repository = email_report.create_repository_from_env()
+    report_date = datetime.now(timezone.utc).date()
+    repository.start_run("test-mailbox", [])
+    repository.save_daily_history(
+        "test-mailbox",
+        report_date,
+        "partial",
+        1,
+        {
+            "important_updates": [{"email_id": "mail-1", "summary": "Update"}],
+            "priority_emails": [],
+            "action_items": [{"email_id": "mail-1", "task": "Review"}],
+            "deadlines": [],
+            "events": [],
+        },
+    )
+
+    list_response = client.get("/daily-report/history")
+    detail_response = client.get(
+        f"/daily-report/history/{report_date.isoformat()}"
+    )
+
+    assert list_response.status_code == 200
+    assert list_response.json() == {
+        "reports": [
+            {
+                "date": report_date.isoformat(),
+                "status": "partial",
+                "total_emails": 1,
+            }
+        ]
+    }
+    assert detail_response.status_code == 200
+    assert detail_response.json()["report"]["action_items"] == [
+        {"email_id": "mail-1", "task": "Review"}
+    ]
+    assert client.get(
+        f"/daily-report/history/{(report_date - timedelta(days=1)).isoformat()}"
+    ).status_code == 404
+
+
+def test_clerk_history_endpoints_are_isolated_by_mailbox(monkeypatch):
+    set_clerk_auth_mode(monkeypatch)
+    repository = email_report.create_repository_from_env()
+    first_date = datetime.now(timezone.utc).date()
+    second_date = first_date - timedelta(days=1)
+    report_data = {
+        "important_updates": [],
+        "priority_emails": [],
+        "action_items": [],
+        "deadlines": [],
+        "events": [],
+    }
+    for mailbox_key, report_date in (
+        ("clerk:user_test_123", first_date),
+        ("clerk:user_test_456", second_date),
+    ):
+        repository.start_run(mailbox_key, [])
+        repository.save_daily_history(
+            mailbox_key,
+            report_date,
+            "completed",
+            0,
+            report_data,
+        )
+
+    headers = {"Authorization": "Bearer valid-test-token"}
+    list_response = client.get("/daily-report/history", headers=headers)
+    other_user_report = client.get(
+        f"/daily-report/history/{second_date.isoformat()}",
+        headers=headers,
+    )
+
+    assert list_response.status_code == 200
+    assert list_response.json()["reports"] == [
+        {
+            "date": first_date.isoformat(),
+            "status": "completed",
+            "total_emails": 0,
+        }
+    ]
+    assert other_user_report.status_code == 404
 
 
 def test_daily_report_reuses_saved_analysis_on_next_request(monkeypatch):
@@ -908,7 +995,7 @@ def test_stream_does_not_convert_unexpected_exception_to_partial_result(
     response = client.get("/daily-report/stream")
     events = parse_sse_events(response.text)
 
-    assert analyzed == ["email-1"]
+    assert analyzed == ["email-1", "email-2"]
     assert events[0]["type"] == "started"
     assert events[-1] == {
         "type": "error",

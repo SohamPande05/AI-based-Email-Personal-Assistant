@@ -472,6 +472,47 @@ def test_fetch_emails_paginates_up_to_total_limit(monkeypatch):
     )
 
 
+def test_fetch_emails_paginates_all_results_by_default(monkeypatch):
+    message_ids = [f"email-{index}" for index in range(12)]
+    pages = [
+        FakeRequest(result={
+            "messages": [{"id": message_id} for message_id in message_ids[start:start + 5]],
+            "nextPageToken": f"page-{page_number + 1}",
+        })
+        for page_number, start in enumerate((0, 5))
+    ]
+    pages.append(FakeRequest(result={
+        "messages": [{"id": message_id} for message_id in message_ids[10:]],
+    }))
+    timestamp = str(int(datetime(2026, 10, 29, tzinfo=timezone.utc).timestamp() * 1000))
+    messages = FakeMessages(
+        list_requests=pages,
+        message_requests={
+            message_id: FakeRequest(result={
+                "id": message_id,
+                "internalDate": timestamp,
+                "payload": {"headers": []},
+            })
+            for message_id in message_ids
+        },
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda: FakeService(messages),
+    )
+
+    emails = gmail_client.fetch_emails()
+
+    assert [email.id for email in emails] == message_ids
+    assert [call["pageToken"] for call in messages.list_calls] == [
+        None,
+        "page-1",
+        "page-2",
+    ]
+    assert [call["maxResults"] for call in messages.list_calls] == [5, 5, 5]
+
+
 def test_fetch_emails_filters_selected_utc_date_across_pages(monkeypatch):
     selected_date = datetime(2026, 10, 29, tzinfo=timezone.utc).date()
     outside_ids = [f"outside-{index}" for index in range(5)]

@@ -104,7 +104,9 @@ def test_structured_date_migration_backfills_legacy_phrases_as_unresolved(
         email_record_id,
         "clerk:user_test_123",
     ) is None
-    assert "google_credentials" not in set(inspect(engine).get_table_names())
+    table_names = set(inspect(engine).get_table_names())
+    assert "daily_report_history" in table_names
+    assert "google_credentials" not in table_names
     engine.dispose()
 
     command.downgrade(config, BASE_REVISION)
@@ -125,6 +127,7 @@ def test_structured_date_migration_backfills_legacy_phrases_as_unresolved(
         ).one()
     assert legacy_mailbox.account_key == "default"
     assert legacy_analysis.summary == "Legacy analysis"
+    assert "daily_report_history" not in metadata.tables
     assert "google_credentials" not in metadata.tables
     engine.dispose()
 

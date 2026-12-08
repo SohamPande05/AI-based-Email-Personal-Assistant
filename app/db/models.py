@@ -1,11 +1,12 @@
 """Persistent email processing models."""
 
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Integer,
@@ -35,6 +36,46 @@ class MailboxRecord(Base):
 
     emails: Mapped[list["EmailRecord"]] = relationship(back_populates="mailbox")
     runs: Mapped[list["ProcessingRunRecord"]] = relationship(back_populates="mailbox")
+    daily_history: Mapped[list["DailyReportHistoryRecord"]] = relationship(
+        back_populates="mailbox",
+        cascade="all, delete-orphan",
+    )
+
+
+class DailyReportHistoryRecord(Base):
+    """A mailbox-scoped snapshot of one day's actionable report highlights."""
+
+    __tablename__ = "daily_report_history"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('completed', 'partial')",
+            name="ck_daily_report_history_status",
+        ),
+        UniqueConstraint(
+            "mailbox_id",
+            "report_date",
+            name="uq_daily_report_history_mailbox_date",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    mailbox_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("mailboxes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    report_date: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    total_emails: Mapped[int] = mapped_column(Integer, nullable=False)
+    report_data: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    mailbox: Mapped[MailboxRecord] = relationship(back_populates="daily_history")
 
 
 class EmailRecord(Base):

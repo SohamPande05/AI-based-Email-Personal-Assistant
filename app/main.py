@@ -9,11 +9,13 @@ from datetime import date
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import SecretStr
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.authentication import ClerkTokenVerifier, get_report_subject
+from app.db.repository import EmailRepository
 from app.db.session import get_database_url
 from app.logging_config import configure_logging
 from app.services.ai_agent import (
@@ -68,7 +70,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
 
 app = FastAPI(
     title="AI Email Personal Assistant",
-    description="AI email assistant using Microsoft Agent Framework and Ollama",
+    description="AI email assistant using Microsoft Agent Framework",
     lifespan=lifespan,
 )
 
@@ -272,6 +274,52 @@ async def disconnect_gmail_account(
             detail="Gmail account could not be disconnected.",
         ) from exc
     return {"disconnected": disconnected}
+
+
+def _daily_history_scope(subject: str | None) -> tuple[EmailRepository, str]:
+    try:
+        mailbox_key = (
+            email_report.mailbox_key_for_subject(subject)
+            if subject is not None
+            else email_report.mailbox_key_from_env()
+        )
+        repository = email_report.create_repository_from_env()
+        repository.purge_expired_data()
+        return repository, mailbox_key
+    except (email_report.RepositoryConfigurationError, SQLAlchemyError) as exc:
+        logger.error(
+            "Daily report history access failed; error_type=%s.",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Daily report history could not be accessed.",
+        ) from exc
+
+
+@app.get("/daily-report/history")
+async def list_daily_report_history(
+    subject: str | None = Depends(get_report_subject),
+):
+    """List saved report dates for the authenticated mailbox."""
+    repository, mailbox_key = _daily_history_scope(subject)
+    return {"reports": repository.list_daily_history(mailbox_key)}
+
+
+@app.get("/daily-report/history/{report_date}")
+async def get_daily_report_history(
+    report_date: date,
+    subject: str | None = Depends(get_report_subject),
+):
+    """Return one saved report snapshot for the authenticated mailbox."""
+    repository, mailbox_key = _daily_history_scope(subject)
+    record = repository.get_daily_history(mailbox_key, report_date)
+    if record is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No saved report exists for that date.",
+        )
+    return record
 
 
 @app.get("/daily-report")

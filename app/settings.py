@@ -29,6 +29,67 @@ class OllamaSettings(BaseSettings):
     timeout: float = Field(default=120.0, gt=0, allow_inf_nan=False)
 
 
+class NvidiaNimSettings(BaseSettings):
+    """NVIDIA NIM connection settings used by the email analysis service."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="NVIDIA_",
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+        validate_default=True,
+    )
+
+    api_key: SecretStr | None = None
+    model: str = Field(
+        default="moonshotai/kimi-k3.1-pro",
+        min_length=1,
+        pattern=r"^\S+$",
+    )
+    base_url: AnyHttpUrl = AnyHttpUrl("https://integrate.api.nvidia.com/v1")
+    timeout: float = Field(default=120.0, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def validate_api_key(self) -> "NvidiaNimSettings":
+        if self.api_key is None or not self.api_key.get_secret_value():
+            raise ValueError("NVIDIA_API_KEY must be configured.")
+        return self
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, url: AnyHttpUrl) -> AnyHttpUrl:
+        if (
+            url.scheme != "https"
+            and url.host not in {"localhost", "127.0.0.1", "::1"}
+        ):
+            raise ValueError(
+                "NVIDIA_BASE_URL must use HTTPS except for a local endpoint."
+            )
+        return url
+
+    @property
+    def required_api_key(self) -> SecretStr:
+        if self.api_key is None:
+            raise RuntimeError("NVIDIA_API_KEY must be configured.")
+        return self.api_key
+
+
+class AIProviderSettings(BaseSettings):
+    """Select the configured email-analysis provider."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="AI_",
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+        validate_default=True,
+    )
+
+    provider: Literal["ollama", "nvidia"] = "ollama"
+
+
 class AuthSettings(BaseSettings):
     """Authentication mode and Clerk token-verification configuration."""
 

@@ -35,27 +35,47 @@ The goal is to help a user quickly understand what matters most in their inbox w
 
 ## AI model configuration
 
-The approved model provider is Ollama, using the
-[Microsoft Agent Framework Ollama connector](https://github.com/microsoft/agent-framework/blob/main/python/packages/ollama/README.md)
-(`agent-framework-ollama`). The model defaults to `llama3.1:8b`; set
-`OLLAMA_MODEL` to use a different non-empty Ollama model tag. `OLLAMA_HOST`
-defaults to `http://localhost:11434` and must be an HTTP(S) URL.
-`OLLAMA_TIMEOUT` defaults to 120 seconds and must be a positive finite number.
-Invalid values fail application startup or CLI initialization instead of
-silently falling back to defaults.
+The app supports Ollama and NVIDIA NIM through Microsoft Agent Framework. The
+default provider remains Ollama. Set `AI_PROVIDER=nvidia` to use NVIDIA NIM;
+the NVIDIA model defaults to `moonshotai/kimi-k3.1-pro` and the base URL defaults
+to `https://integrate.api.nvidia.com/v1`. NIM requires `NVIDIA_API_KEY`; optional
+settings are `NVIDIA_MODEL`, `NVIDIA_BASE_URL`, and `NVIDIA_TIMEOUT` (120
+seconds by default). Invalid provider settings fail startup or CLI
+initialization instead of silently falling back to defaults.
 
-Ollama runs locally by default. If you configure a remote Ollama host, email
-content is sent to that host; use only a trusted endpoint. Dependencies are
-pinned in `requirements.txt`.
+For Ollama, the model defaults to `llama3.1:8b`; set `OLLAMA_MODEL` to use a
+different non-empty Ollama model tag. `OLLAMA_HOST` defaults to
+`http://localhost:11434` and `OLLAMA_TIMEOUT` defaults to 120 seconds.
 
-In PowerShell, pull the configured model before starting the application:
+Ollama runs locally by default. NVIDIA NIM sends email content to NVIDIA's
+inference endpoint. Use only a trusted endpoint and keep `NVIDIA_API_KEY` in a
+secret store or an uncommitted `.env` file. Dependencies are pinned in
+`requirements.txt`.
+
+To use Ollama in PowerShell, pull the configured model before starting:
 
 ```powershell
+$env:AI_PROVIDER = "ollama"
 $env:OLLAMA_MODEL = "llama3.1:8b"
 $env:OLLAMA_HOST = "http://localhost:11434"
 $env:OLLAMA_TIMEOUT = "120"
 ollama pull $env:OLLAMA_MODEL
 ```
+
+To use NVIDIA NIM, configure the provider and API key in `.env`:
+
+```text
+AI_PROVIDER=nvidia
+NVIDIA_API_KEY=<your NVIDIA API key>
+NVIDIA_MODEL=moonshotai/kimi-k3.1-pro
+NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
+NVIDIA_TIMEOUT=120
+```
+
+The Kimi NIM catalog lists structured output as supported, but its published
+model API schema does not document the `response_format` field used by this
+application. Verify structured email output with the live endpoint before
+relying on NIM in production.
 
 ## Date and time interpretation
 
@@ -85,7 +105,7 @@ with `alembic upgrade head`.
 - Pydantic
 - Google Gmail API
 - Agent Framework
-- Ollama / local LLM support
+- Ollama and NVIDIA NIM LLM support
 - Python-dotenv
 - SQLite, SQLAlchemy, and Alembic
 - BeautifulSoup
@@ -114,7 +134,7 @@ Gmail inbox
         ↓
 Email validation (Pydantic)
         ↓
-AI analysis with Agent Framework + Ollama
+AI analysis with Agent Framework + the configured model provider
         ↓
 Structured email analysis
         ↓
@@ -128,12 +148,15 @@ FastAPI API + Streamlit dashboard
 Before running the project:
 
 - Python 3.10 or newer
-- Ollama installed and running locally
+- Ollama installed and running locally when `AI_PROVIDER=ollama`
+- An NVIDIA API key when `AI_PROVIDER=nvidia`
 - Clerk Google OAuth configuration for per-user Gmail access in web mode
 - Google OAuth client credentials only if enabling direct local OAuth
 
-Ollama must be installed and running locally. See [AI model configuration](#ai-model-configuration)
-for the approved model and setup instructions.
+Configure one supported AI provider. Ollama must be installed and running
+locally when using the default `AI_PROVIDER=ollama`. NVIDIA NIM requires
+`NVIDIA_API_KEY` and network access to the configured endpoint. See
+[AI model configuration](#ai-model-configuration) for setup instructions.
 
 ## Setup
 
@@ -285,9 +308,11 @@ Before deploying:
 1. Create a PostgreSQL database with a pooled connection URL and configure
    `DATABASE_URL`. Production startup rejects SQLite because a Vercel function's
    local filesystem is not persistent.
-2. Provide `OLLAMA_HOST` for a trusted, network-accessible remote Ollama server.
-   The default `localhost` value points inside the function and will not work.
-   Email content is sent to this Ollama endpoint for analysis.
+2. Select an inference provider reachable from the Vercel function. For Ollama,
+   provide `OLLAMA_HOST` for a trusted remote server; the default `localhost`
+   value points inside the function and will not work. For NVIDIA NIM, set
+   `AI_PROVIDER=nvidia` and provide `NVIDIA_API_KEY`. Email content is sent to
+   the configured inference endpoint.
 3. Set the Vercel project's Python version to 3.12 (the repository's
    `.python-version` does this) and deploy from the repository root. Vercel
    detects the FastAPI instance in `app/main.py`; `vercel.json` excludes local
@@ -300,7 +325,10 @@ Before deploying:
    - `APP_ENV=production`
    - `AUTH_MODE=clerk`
    - `DATABASE_URL` (PostgreSQL pooled URL)
-   - `OLLAMA_HOST`, `OLLAMA_MODEL`, and `OLLAMA_TIMEOUT`
+   - `AI_PROVIDER`
+   - For Ollama: `OLLAMA_HOST`, `OLLAMA_MODEL`, and `OLLAMA_TIMEOUT`
+   - For NVIDIA NIM: `NVIDIA_API_KEY`, `NVIDIA_MODEL`, `NVIDIA_BASE_URL`, and
+     `NVIDIA_TIMEOUT`
    - `CLERK_SECRET_KEY`, `CLERK_ISSUER`, `CLERK_JWKS_URL`, and
      `CLERK_AUDIENCE`
    - `CLERK_AUTHORIZED_PARTIES` as a JSON array containing the Streamlit UI
@@ -358,7 +386,7 @@ refreshed.
 
 - Email analyses are validated against the `EmailAnalysis` Pydantic model and
   checked to ensure the returned email ID matches the input.
-- Ollama/MAF framework failures are retried at most twice after the initial
+- Model-provider/MAF framework failures are retried at most twice after the initial
   request, with exponential backoff. Invalid or missing structured output is
   rejected without retrying.
 - Gmail read requests retry transient network errors, HTTP 429 rate limits, and
@@ -374,6 +402,11 @@ refreshed.
   request-level errors, not partial reports.
 - Both endpoints return a successful empty report when Gmail returns no
   messages. Each email is processed at most once per request.
+- Up to three email analyses run concurrently. This can reduce inbox wait time,
+  but does not reduce total model work. Streaming progress/results are emitted
+  as work completes; the generated report retains the original email order.
+  Increase the limit in `app/workflows/email_report.py` only after checking the
+  configured model provider's rate limits.
 - Application logs record processing stages, counts, durations, and error
   categories; they avoid email content, credentials, and unnecessary personal
   data.
@@ -384,7 +417,7 @@ Run the test suite with:
 python -m pytest
 ```
 
-The opt-in email-analysis evaluation uses a small set in
+The opt-in Ollama email-analysis evaluation uses a small set in
 [`tests/fixtures/email_analysis_eval.json`](./tests/fixtures/email_analysis_eval.json)
 as a small golden set. It checks summary evidence, priority, expected action
 items and their deadlines, standalone deadlines and events, and normalized
@@ -397,6 +430,7 @@ during normal test runs; set the opt-in flag after starting Ollama and pulling
 `OLLAMA_MODEL`:
 
 ```powershell
+$env:AI_PROVIDER = "ollama"
 $env:RUN_OLLAMA_EVAL = "1"
 python -m pytest tests/test_ollama_action_extraction.py tests/test_ollama_output_quality.py
 ```
@@ -433,23 +467,24 @@ recovered as pending.
 
 The initial migration is in `migrations/versions`. Back up the SQLite database
 file locally, or configure backups for the production PostgreSQL provider, to
-preserve processing history. Database records do not have an automatic
-retention/deletion policy. Sign-out, Google disconnection, or deleting a Clerk
-account does not automatically erase previously persisted email metadata,
-analyses, or tasks. Before production, define and operationalize a retention
-period and a tested purge/backup procedure. The application does not store
-Clerk/Google credentials; protect the SQLite file and backups with deployment-
-managed access controls and encryption-at-rest.
+preserve processing history. Daily report history contains only actionable
+highlights and is retained for the latest seven UTC calendar days. Expired
+history and saved analyses/tasks are purged when report or history endpoints
+are accessed; email checkpoints are reset to pending when their analysis is
+removed. Older history is not backfilled automatically. Sign-out, Google
+disconnection, or deleting a Clerk account does not erase retained mailbox
+records. The application does not store Clerk/Google credentials; protect the
+SQLite file and backups with deployment-managed access controls and
+encryption-at-rest.
 
 ## Gmail Inbox
 
 Clerk mode retrieves mail for the signed-in user's connected Google account.
 Direct local Gmail OAuth is optional and requires the development-only settings
-above. `GMAIL_MAX_RESULTS` defaults to 10 and must be a positive integer. Gmail
-retrieval searches the Inbox, excludes spam and trash, and does not include
-archived messages. Set `$env:GMAIL_MAX_RESULTS = "20"` to process up to 20
-messages in a run. The legacy `data/sample_emails.json` is not used by the
-active pipeline.
+above. Gmail retrieval follows pagination until all matching Inbox messages
+have been loaded; it excludes spam and trash, and does not include archived
+messages. The legacy `data/sample_emails.json` is not used by the active
+pipeline.
 
 Both report endpoints accept an optional UTC calendar date to process only
 messages received on that date:
@@ -460,4 +495,6 @@ messages received on that date:
 ```
 
 When omitted, the endpoints process the selected source without a date filter.
-For Gmail, the configured message limit applies to messages matching the date.
+The Streamlit daily report supplies the current UTC date. Gmail retrieval
+follows all result pages for the selected query; it has no default total
+message limit.

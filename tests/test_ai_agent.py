@@ -16,7 +16,7 @@ from app.models.analysis import EmailAnalysis, EmailAnalysisFields
 from app.models.email import Email
 from app.services import ai_agent
 from app.services.ai_agent import EmailAnalysisError
-from app.settings import OllamaSettings
+from app.settings import NvidiaNimSettings, OllamaSettings
 
 
 @pytest.fixture(autouse=True)
@@ -151,6 +151,106 @@ def test_open_email_analysis_runtime_closes_its_client_and_reuses_it(monkeypatch
             "model": "runtime-model",
             "client": ollama_clients[0],
         }
+
+
+def test_open_email_analysis_runtime_configures_nvidia_nim_client(monkeypatch):
+    lifecycle = []
+    connectors = []
+    openai_clients = []
+    settings = NvidiaNimSettings(
+        api_key="test-api-key",
+        model="moonshotai/kimi-k3.1-pro",
+        base_url="https://integrate.api.nvidia.com/v1",
+        timeout=30,
+        _env_file=None,
+    )
+
+    class FakeOpenAIClient:
+        def __init__(self, **kwargs):
+            openai_clients.append(self)
+            lifecycle.append(("created", kwargs))
+
+        async def close(self):
+            lifecycle.append(("closed",))
+
+    def make_connector(**kwargs):
+        connector = object()
+        connectors.append((connector, kwargs.copy()))
+        return connector
+
+    monkeypatch.setattr(ai_agent, "AsyncOpenAI", FakeOpenAIClient)
+    monkeypatch.setattr(ai_agent, "OpenAIChatCompletionClient", make_connector)
+    monkeypatch.setattr(ai_agent, "Agent", lambda **kwargs: kwargs)
+
+    async def exercise_runtime():
+        async with ai_agent.open_email_analysis_runtime(settings) as runtime:
+            agents = [runtime.create_agent(), runtime.create_agent()]
+            assert agents[0]["client"] is connectors[0][0]
+            assert agents[1]["client"] is connectors[1][0]
+            assert connectors[0][0] is not connectors[1][0]
+            assert connectors[0][1]["async_client"] is connectors[1][1]["async_client"]
+        assert lifecycle[-1] == ("closed",)
+
+    asyncio.run(exercise_runtime())
+
+    assert lifecycle == [
+        (
+            "created",
+            {
+                "api_key": "test-api-key",
+                "base_url": "https://integrate.api.nvidia.com/v1",
+                "timeout": 30.0,
+            },
+        ),
+        ("closed",),
+    ]
+    assert len(connectors) == 2
+    for _, options in connectors:
+        assert options == {
+            "model": "moonshotai/kimi-k3.1-pro",
+            "base_url": "https://integrate.api.nvidia.com/v1",
+            "async_client": openai_clients[0],
+        }
+
+
+def test_open_email_analysis_runtime_selects_nvidia_from_environment(monkeypatch):
+    lifecycle = []
+    monkeypatch.setenv("AI_PROVIDER", "nvidia")
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-api-key")
+
+    class FakeOpenAIClient:
+        def __init__(self, **kwargs):
+            lifecycle.append(("created", kwargs))
+
+        async def close(self):
+            lifecycle.append(("closed",))
+
+    monkeypatch.setattr(ai_agent, "AsyncOpenAI", FakeOpenAIClient)
+    monkeypatch.setattr(
+        ai_agent,
+        "OpenAIChatCompletionClient",
+        lambda **kwargs: object(),
+    )
+    monkeypatch.setattr(ai_agent, "Agent", lambda **kwargs: kwargs)
+
+    async def exercise_runtime():
+        async with ai_agent.open_email_analysis_runtime() as runtime:
+            runtime.create_agent()
+        assert lifecycle[-1] == ("closed",)
+
+    asyncio.run(exercise_runtime())
+
+    assert lifecycle == [
+        (
+            "created",
+            {
+                "api_key": "test-api-key",
+                "base_url": "https://integrate.api.nvidia.com/v1",
+                "timeout": 120.0,
+            },
+        ),
+        ("closed",),
+    ]
 
 
 def test_analyze_email_can_share_runtime_across_concurrent_calls(monkeypatch):

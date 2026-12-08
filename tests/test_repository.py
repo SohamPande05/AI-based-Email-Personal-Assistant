@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from app.db.base import Base
 from app.db.models import (
     AnalysisRecord,
+    DailyReportHistoryRecord,
     EmailRecord,
     ProcessingAttemptRecord,
     ProcessingRunRecord,
@@ -344,6 +345,143 @@ def test_saved_analyses_are_isolated_by_mailbox_owner(repository):
         "User two's private analysis."
     )
     assert repo.get_analysis(second_record.id, "clerk:user-one") is None
+
+
+def test_daily_history_is_mailbox_scoped_and_stores_only_actionable_sections(
+    repository,
+):
+    repo, _ = repository
+    today = date(2026, 10, 20)
+    repo.start_run("clerk:user-one", [])
+    repo.start_run("clerk:user-two", [])
+    actionable_data = {
+        "important_updates": [{"email_id": "mail-1", "summary": "Update"}],
+        "priority_emails": [],
+        "action_items": [{"email_id": "mail-1", "task": "Review"}],
+        "deadlines": [],
+        "events": [],
+        "email_summaries": [{"email_id": "mail-1", "summary": "Private detail"}],
+    }
+
+    repo.save_daily_history(
+        "clerk:user-one",
+        today,
+        "completed",
+        1,
+        actionable_data,
+    )
+    repo.save_daily_history(
+        "clerk:user-two",
+        today,
+        "partial",
+        0,
+        actionable_data,
+    )
+
+    assert repo.list_daily_history("clerk:user-one") == [
+        {"date": today.isoformat(), "status": "completed", "total_emails": 1}
+    ]
+    assert repo.get_daily_history("clerk:user-two", today) == {
+        "date": today.isoformat(),
+        "status": "partial",
+        "total_emails": 0,
+        "report": {
+            "important_updates": actionable_data["important_updates"],
+            "priority_emails": [],
+            "action_items": actionable_data["action_items"],
+            "deadlines": [],
+            "events": [],
+        },
+    }
+    assert repo.get_daily_history("clerk:user-one", date(2026, 10, 19)) is None
+
+
+def test_retention_purges_history_and_analyses_outside_seven_days(repository):
+    repo, factory = repository
+    today = date(2026, 10, 20)
+    oldest_retained = today - timedelta(days=6)
+    report_data = {
+        "important_updates": [],
+        "priority_emails": [],
+        "action_items": [],
+        "deadlines": [],
+        "events": [],
+    }
+    record_ids = {}
+
+    for email_id, created_at in (
+        (
+            "oldest-retained",
+            datetime(2026, 10, 14, 23, 59, tzinfo=timezone.utc),
+        ),
+        (
+            "expired",
+            datetime(2026, 10, 13, 23, 59, tzinfo=timezone.utc),
+        ),
+        (
+            "actively-processing",
+            datetime(2026, 10, 13, 23, 59, tzinfo=timezone.utc),
+        ),
+    ):
+        email = make_email(email_id)
+        run_id, records = repo.start_run("mailbox-a", [email])
+        record = records[email_id]
+        attempt_id = repo.mark_processing(run_id, record.id)
+        assert attempt_id is not None
+        repo.mark_processed(run_id, record.id, attempt_id, make_analysis(email_id))
+        repo.finish_run(run_id)
+        with factory.begin() as session:
+            analysis = session.scalar(
+                select(AnalysisRecord).where(AnalysisRecord.email_id == record.id)
+            )
+            analysis.created_at = created_at
+            saved_email = session.get(EmailRecord, record.id)
+            if email_id == "actively-processing":
+                saved_email.status = "processing"
+        record_ids[email_id] = record.id
+
+    for history_date in (today, oldest_retained, today - timedelta(days=7)):
+        repo.save_daily_history(
+            "mailbox-a",
+            history_date,
+            "completed",
+            1,
+            report_data,
+        )
+
+    result = repo.purge_expired_data(today)
+
+    assert result == {"history": 1, "analyses": 1}
+    with factory() as session:
+        retained = session.get(EmailRecord, record_ids["oldest-retained"])
+        expired = session.get(EmailRecord, record_ids["expired"])
+        active = session.get(EmailRecord, record_ids["actively-processing"])
+        assert retained.status == "processed"
+        assert expired.status == "pending"
+        assert expired.processed_at is None
+        assert active.status == "processing"
+        assert session.scalar(
+            select(AnalysisRecord).where(
+                AnalysisRecord.email_id == record_ids["oldest-retained"]
+            )
+        ) is not None
+        assert session.scalar(
+            select(AnalysisRecord).where(
+                AnalysisRecord.email_id == record_ids["expired"]
+            )
+        ) is None
+        assert session.scalar(
+            select(AnalysisRecord).where(
+                AnalysisRecord.email_id == record_ids["actively-processing"]
+            )
+        ) is not None
+        assert len(session.scalars(select(TaskRecord)).all()) == 2
+        history_dates = set(
+            session.scalars(
+                select(DailyReportHistoryRecord.report_date)
+            ).all()
+        )
+        assert history_dates == {today, oldest_retained}
 
 
 def test_run_cannot_claim_email_record_from_another_mailbox(repository):

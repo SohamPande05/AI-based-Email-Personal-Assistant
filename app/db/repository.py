@@ -3,16 +3,17 @@
 import logging
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import (
     AnalysisRecord,
+    DailyReportHistoryRecord,
     EmailRecord,
     MailboxRecord,
     ProcessingAttemptRecord,
@@ -572,6 +573,167 @@ class EmailRepository:
             if run is None:
                 raise RuntimeError("Processing run disappeared while recording failure.")
             run.emails_failed += 1
+
+    def save_daily_history(
+        self,
+        mailbox_key: str,
+        report_date: date,
+        status: str,
+        total_emails: int,
+        report_data: dict,
+    ) -> None:
+        if status not in {"completed", "partial"}:
+            raise ValueError("Daily history status must be completed or partial.")
+        history_sections = (
+            "important_updates",
+            "priority_emails",
+            "action_items",
+            "deadlines",
+            "events",
+        )
+        actionable_data = {
+            section: report_data.get(section, [])
+            for section in history_sections
+        }
+        if any(not isinstance(items, list) for items in actionable_data.values()):
+            raise ValueError("Daily history sections must contain lists.")
+
+        now = utc_now()
+        with self.session_factory.begin() as session:
+            mailbox = session.scalar(
+                select(MailboxRecord).where(
+                    MailboxRecord.account_key == mailbox_key
+                )
+            )
+            if mailbox is None:
+                raise RuntimeError("Cannot save history for an unknown mailbox.")
+
+            insert = self._insert_for_dialect(
+                session,
+                DailyReportHistoryRecord,
+            ).values(
+                mailbox_id=mailbox.id,
+                report_date=report_date,
+                status=status,
+                total_emails=total_emails,
+                report_data=actionable_data,
+                created_at=now,
+                updated_at=now,
+            )
+            session.execute(
+                insert.on_conflict_do_update(
+                    index_elements=["mailbox_id", "report_date"],
+                    set_={
+                        "status": status,
+                        "total_emails": total_emails,
+                        "report_data": actionable_data,
+                        "updated_at": now,
+                    },
+                )
+            )
+
+    def list_daily_history(self, mailbox_key: str) -> list[dict]:
+        with self.session_factory() as session:
+            records = session.scalars(
+                select(DailyReportHistoryRecord)
+                .join(
+                    MailboxRecord,
+                    DailyReportHistoryRecord.mailbox_id == MailboxRecord.id,
+                )
+                .where(MailboxRecord.account_key == mailbox_key)
+                .order_by(DailyReportHistoryRecord.report_date.desc())
+            ).all()
+            return [
+                {
+                    "date": record.report_date.isoformat(),
+                    "status": record.status,
+                    "total_emails": record.total_emails,
+                }
+                for record in records
+            ]
+
+    def get_daily_history(
+        self,
+        mailbox_key: str,
+        report_date: date,
+    ) -> dict | None:
+        with self.session_factory() as session:
+            record = session.scalar(
+                select(DailyReportHistoryRecord)
+                .join(
+                    MailboxRecord,
+                    DailyReportHistoryRecord.mailbox_id == MailboxRecord.id,
+                )
+                .where(
+                    MailboxRecord.account_key == mailbox_key,
+                    DailyReportHistoryRecord.report_date == report_date,
+                )
+            )
+            if record is None:
+                return None
+            return {
+                "date": record.report_date.isoformat(),
+                "status": record.status,
+                "total_emails": record.total_emails,
+                "report": record.report_data,
+            }
+
+    def purge_expired_data(self, today: date | None = None) -> dict[str, int]:
+        current_date = today or datetime.now(timezone.utc).date()
+        oldest_retained_date = current_date - timedelta(days=6)
+        analysis_cutoff = datetime.combine(
+            oldest_retained_date,
+            datetime.min.time(),
+            tzinfo=timezone.utc,
+        )
+        now = utc_now()
+
+        with self.session_factory.begin() as session:
+            expired_history_count = session.execute(
+                delete(DailyReportHistoryRecord).where(
+                    DailyReportHistoryRecord.report_date < oldest_retained_date
+                )
+            ).rowcount or 0
+
+            expired_analyses = session.execute(
+                select(AnalysisRecord.id, AnalysisRecord.email_id)
+                .join(EmailRecord, AnalysisRecord.email_id == EmailRecord.id)
+                .where(
+                    AnalysisRecord.created_at < analysis_cutoff,
+                    EmailRecord.status != "processing",
+                )
+            ).all()
+            analysis_ids = [record.id for record in expired_analyses]
+            email_ids = [record.email_id for record in expired_analyses]
+            if analysis_ids:
+                session.execute(
+                    delete(TaskRecord).where(
+                        TaskRecord.analysis_id.in_(analysis_ids)
+                    )
+                )
+                session.execute(
+                    delete(AnalysisRecord).where(
+                        AnalysisRecord.id.in_(analysis_ids)
+                    )
+                )
+                session.execute(
+                    update(EmailRecord)
+                    .where(
+                        EmailRecord.id.in_(email_ids),
+                        EmailRecord.status != "processing",
+                    )
+                    .values(
+                        status="pending",
+                        processing_started_at=None,
+                        processed_at=None,
+                        updated_at=now,
+                    )
+                )
+
+            return {
+                "history": expired_history_count,
+                "analyses": len(analysis_ids),
+            }
 
 
 def create_repository_from_env() -> EmailRepository:

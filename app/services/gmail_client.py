@@ -35,8 +35,7 @@ MAX_REQUEST_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 0.5
 # Search the Inbox only; exclude messages in spam and trash.
 DEFAULT_GMAIL_QUERY = "in:inbox -in:spam -in:trash"
-DEFAULT_MAX_RESULTS = 10
-# Messages requested per Gmail API call; max_results caps the full retrieval.
+# Messages requested per Gmail API call.
 GMAIL_PAGE_SIZE = 5
 
 
@@ -293,13 +292,13 @@ def _email_from_message(message: dict, index: int) -> Email:
 
 def fetch_emails(
     query: str = DEFAULT_GMAIL_QUERY,
-    max_results: int = DEFAULT_MAX_RESULTS,
+    max_results: int | None = None,
     received_on: date | None = None,
     *,
     access_token: SecretStr | None = None,
     allow_local_oauth: bool = False,
 ) -> list[Email]:
-    if (
+    if max_results is not None and (
         isinstance(max_results, bool)
         or not isinstance(max_results, int)
         or max_results < 1
@@ -326,15 +325,19 @@ def fetch_emails(
             f"before:{search_end:%Y/%m/%d}"
         )
 
-    while len(emails) < max_results:
-        remaining = max_results - len(emails)
+    while max_results is None or len(emails) < max_results:
+        remaining = (
+            max_results - len(emails)
+            if max_results is not None
+            else None
+        )
         list_params = {
             "userId": "me",
             "q": search_query,
             # Date searches fetch full pages because some results may be filtered out.
             "maxResults": (
                 GMAIL_PAGE_SIZE
-                if received_on is not None
+                if received_on is not None or remaining is None
                 else min(GMAIL_PAGE_SIZE, remaining)
             ),
         }
@@ -377,10 +380,10 @@ def fetch_emails(
                 or email.received_at.astimezone(timezone.utc).date() == received_on
             ):
                 emails.append(email)
-                if len(emails) == max_results:
+                if max_results is not None and len(emails) == max_results:
                     break
 
-        # Stop at the total limit or when Gmail has no further page.
+        # Stop at an explicit limit or when Gmail has no further page.
         page_token = response.get("nextPageToken")
         if not page_token:
             break

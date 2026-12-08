@@ -3,7 +3,7 @@
 from html import escape
 import json
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timezone
 import requests
 import streamlit as st
 from streamlit import config as streamlit_config
@@ -429,6 +429,29 @@ def get_report_count(report: object, key: str, default: int = 0) -> int:
     return value
 
 
+def render_processing_result(slot, result: dict) -> None:
+    with slot.container():
+        if result["type"] == "email_error":
+            st.warning(f"Could not analyze '{result['subject']}': {result['message']}")
+            st.caption(f"Email {result['current']} of {result['total']}")
+            return
+
+        with st.container(border=True):
+            st.markdown(f"**{result['subject']}**")
+            st.markdown(
+                f'<span class="priority-badge priority-{result["priority"]}">'
+                f'{result["priority"].upper()} PRIORITY</span>',
+                unsafe_allow_html=True,
+            )
+            st.write(result["summary"])
+            if result["action_items"]:
+                st.caption("Action items identified")
+                for task_item in result["action_items"]:
+                    task = normalize_record(task_item).get("task", task_item)
+                    st.write(f"- {task}")
+            st.caption(f"Email {result['current']} of {result['total']}")
+
+
 def as_list(value: object) -> list:
     if value is None:
         return []
@@ -528,8 +551,12 @@ def get_daily_report(
     status = st.empty()
     inbox_section = st.empty()
     with inbox_section.container():
-        section_heading("Processing inbox", "Your emails are analyzed one at a time. Results appear as each analysis finishes.")
+        section_heading(
+            "Processing inbox",
+            "Results are numbered in inbox order and appear as each analysis finishes.",
+        )
         live_results = st.container()
+    email_result_slots = []
     final_report = None
     inbox_results = []
     total = 0
@@ -541,6 +568,7 @@ def get_daily_report(
 
     with requests.get(
         API_URL,
+        params={"date": datetime.now(timezone.utc).date().isoformat()},
         stream=True,
         timeout=(CONNECT_TIMEOUT, None),
         headers=report_api_headers(id_token),
@@ -563,6 +591,8 @@ def get_daily_report(
             if event_type == "started":
                 # Initialize counts and show the report's total email count.
                 total = event.get("total", 0)
+                with live_results:
+                    email_result_slots = [st.empty() for _ in range(total)]
                 status.info(f"Processing {total} emails.")
                 progress.progress(0)
                 render_overview(
@@ -580,7 +610,7 @@ def get_daily_report(
                 current = event.get("current", processed)
                 subject = event.get("subject", "Email")
                 status.info(f"Analyzing email {current} of {total}: {subject}")
-                progress.progress(min(current / total, 1.0) if total else 0)
+                progress.progress(min(processed / total, 1.0) if total else 0)
             elif event_type == "email_completed":
                 # Add this result immediately, then refresh live dashboard metrics.
                 processed += 1
@@ -606,17 +636,12 @@ def get_daily_report(
                     "total": total,
                 }
                 inbox_results.append(result)
-                with live_results:
-                    with st.container(border=True):
-                        st.markdown(f"**{result['subject']}**")
-                        st.markdown(f'<span class="priority-badge priority-{result["priority"]}">{result["priority"].upper()} PRIORITY</span>', unsafe_allow_html=True)
-                        st.write(result["summary"])
-                        if result["action_items"]:
-                            st.caption("Action items identified")
-                            for task_item in result["action_items"]:
-                                task = normalize_record(task_item).get("task", task_item)
-                                st.write(f"- {task}")
-                        st.caption(f"Email {result['current']} of {result['total']}")
+                current = result["current"]
+                if current < 1 or current > len(email_result_slots):
+                    raise ValueError(
+                        "Received an email result with an invalid inbox position."
+                    )
+                render_processing_result(email_result_slots[current - 1], result)
                 progress.progress(min(processed / total, 1.0) if total else 0)
                 status.info(f"Analyzed {processed} of {total} emails.")
                 render_overview(
@@ -636,10 +661,16 @@ def get_daily_report(
                     "type": "email_error",
                     "subject": event.get("subject", "Email"),
                     "message": event.get("message", "Unknown error"),
+                    "current": event.get("current", processed),
+                    "total": total,
                 }
                 inbox_results.append(result)
-                with live_results:
-                    st.warning(f"Could not analyze '{result['subject']}': {result['message']}")
+                current = result["current"]
+                if current < 1 or current > len(email_result_slots):
+                    raise ValueError(
+                        "Received an email error with an invalid inbox position."
+                    )
+                render_processing_result(email_result_slots[current - 1], result)
                 status.warning(f"Could not analyze '{result['subject']}': {result['message']}")
                 progress.progress(min(processed / total, 1.0) if total else 0)
                 render_overview(
@@ -685,8 +716,130 @@ def get_daily_report(
 
     inbox_section.empty()
     # Save per-email results so Streamlit reruns can render them without reconnecting.
+    inbox_results.sort(key=lambda result: result["current"])
     st.session_state.processing_inbox_results = inbox_results
     return final_report
+
+
+def _get_history_payload(path: str, id_token: str | None) -> dict:
+    response = requests.get(
+        f"{API_BASE_URL}{path}",
+        timeout=(CONNECT_TIMEOUT, 30),
+        headers=report_api_headers(id_token),
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise ValueError("The history API returned an invalid response.")
+    return payload
+
+
+def render_history_page(id_token: str | None) -> None:
+    st.title("Analysis History")
+    st.caption("Saved actionable highlights from the latest seven UTC calendar days.")
+
+    try:
+        history_payload = _get_history_payload(
+            "/daily-report/history",
+            id_token,
+        )
+        reports = history_payload.get("reports")
+        if not isinstance(reports, list):
+            raise ValueError("The history API returned an invalid report list.")
+        if any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("date"), str)
+            or item.get("status") not in {"completed", "partial"}
+            or not isinstance(item.get("total_emails"), int)
+            for item in reports
+        ):
+            raise ValueError("The history API returned an invalid report entry.")
+        if not reports:
+            st.info("No saved reports are available for the last seven days.")
+            return
+
+        report_dates = [item["date"] for item in reports]
+        report_by_date = {item["date"]: item for item in reports}
+        selected_date = st.selectbox(
+            "Report date",
+            report_dates,
+            format_func=lambda value: (
+                f"{value} · {report_by_date[value]['status']} · "
+                f"{report_by_date[value]['total_emails']} emails"
+            ),
+        )
+        detail = _get_history_payload(
+            f"/daily-report/history/{selected_date}",
+            id_token,
+        )
+    except requests.exceptions.HTTPError as exc:
+        if (
+            id_token is not None
+            and exc.response is not None
+            and exc.response.status_code == 401
+        ):
+            clear_report_state(st.session_state)
+            st.info("Your sign-in expired or is no longer valid. Sign in again.")
+            st.logout()
+            st.stop()
+        st.error("Could not load report history from the backend.")
+        return
+    except requests.exceptions.RequestException:
+        st.error("Could not connect to the report history service.")
+        return
+    except ValueError as exc:
+        st.error(f"Could not load report history: {exc}")
+        return
+
+    report = detail.get("report")
+    if (
+        detail.get("date") != selected_date
+        or detail.get("status") not in {"completed", "partial"}
+        or not isinstance(report, dict)
+    ):
+        st.error("The history API returned an invalid report.")
+        return
+
+    st.subheader(selected_date)
+    if detail["status"] == "partial":
+        st.warning("This report contains analyses that completed successfully; some emails failed.")
+    else:
+        st.success(f"{detail.get('total_emails', 0)} emails analyzed.")
+
+    sections = (
+        ("Important Updates", "important_updates", "summary"),
+        ("Priority Emails", "priority_emails", "summary"),
+        ("Action Items", "action_items", "task"),
+        ("Deadlines", "deadlines", "deadline"),
+        ("Events", "events", "event"),
+    )
+    for title, key, label in sections:
+        section_heading(title)
+        items = as_list(report.get(key))
+        if not items:
+            empty_state(f"No {title.lower()} were saved for this date.")
+            continue
+        for item in items:
+            record = normalize_record(item)
+            with st.container(border=True):
+                if key == "priority_emails":
+                    priority = str(record.get("priority", "medium")).lower()
+                    if priority not in {"low", "medium", "high"}:
+                        priority = "medium"
+                    st.markdown(
+                        f'<span class="priority-badge priority-{priority}">'
+                        f'{priority.upper()} PRIORITY</span>',
+                        unsafe_allow_html=True,
+                    )
+                st.write(record.get(label) or "No details available.")
+                if record.get("deadline"):
+                    st.caption(f"Deadline: {record['deadline']}")
+                if record.get("email_id"):
+                    st.caption(email_reference(record))
+                render_date_details(
+                    record.get("structured_deadline")
+                    or record.get("date_details")
+                )
 
 
 # =========================================================
@@ -777,10 +930,23 @@ with st.sidebar:
             st.logout()
     st.divider()
     st.markdown("### Workspace")
-    st.caption("Overview · Attention · Tasks · Schedule")
-    st.divider()
+    selected_page = st.session_state.get("selected_report_page", "Daily Report")
+    if selected_page == "History":
+        if st.button("Back to Daily Report", key="show_daily_report", use_container_width=True):
+            st.session_state.selected_report_page = "Daily Report"
+            st.rerun()
+    else:
+        selected_page = "Daily Report"
+        if st.button("View History", key="show_history", use_container_width=True):
+            st.session_state.selected_report_page = "History"
+            st.rerun()
     st.divider()
     st.caption("AI-generated insights can be imperfect. Verify important details in the original email.")
+
+
+if selected_page == "History":
+    render_history_page(api_id_token)
+    st.stop()
 
 
 # =========================================================
@@ -792,7 +958,9 @@ with header_left:
     st.title("Email Personal Assistant")
     st.markdown('<div class="subtitle">A focused view of what matters, what needs action, and what is coming up.</div>', unsafe_allow_html=True)
 with header_right:
-    st.caption(f"Report view · {datetime.now().strftime('%d %b %Y')}")
+    st.caption(
+        f"Report view · {datetime.now(timezone.utc).strftime('%d %b %Y')} UTC"
+    )
     if st.button("↻ Refresh", use_container_width=True):
         # Clear the cached report and task state to trigger a fresh backend request.
         st.session_state.pop("daily_report", None)
@@ -880,10 +1048,13 @@ if "report_error" in st.session_state:
 elif "daily_report" in st.session_state:
     st.markdown('<div id="processing-inbox"></div>', unsafe_allow_html=True)
     with st.expander("Processing inbox", expanded=False):
-        st.markdown("Your emails are analyzed one at a time. Results appear as each analysis finishes.")
+        st.markdown(
+            "Results are numbered in inbox order and appear as each analysis finishes."
+        )
         for result in st.session_state.get("processing_inbox_results", []):
             if result["type"] == "email_error":
                 st.warning(f"Could not analyze '{result['subject']}': {result['message']}")
+                st.caption(f"Email {result['current']} of {result['total']}")
                 continue
             with st.container(border=True):
                 st.markdown(f"**{result['subject']}**")

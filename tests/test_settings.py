@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.settings import OllamaSettings
+from app.settings import AIProviderSettings, NvidiaNimSettings, OllamaSettings
 
 
 def test_ollama_settings_use_documented_defaults(monkeypatch):
@@ -47,3 +47,58 @@ def test_ollama_settings_reject_invalid_environment_values(
 
     with pytest.raises(ValidationError):
         OllamaSettings(_env_file=None)
+
+
+def test_nvidia_nim_settings_read_environment_values(monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-api-key")
+    monkeypatch.setenv("NVIDIA_MODEL", "moonshotai/kimi-k3.1-pro")
+    monkeypatch.setenv(
+        "NVIDIA_BASE_URL",
+        "https://integrate.api.nvidia.com/v1",
+    )
+    monkeypatch.setenv("NVIDIA_TIMEOUT", "45.5")
+
+    settings = NvidiaNimSettings(_env_file=None)
+
+    assert settings.required_api_key.get_secret_value() == "test-api-key"
+    assert settings.model == "moonshotai/kimi-k3.1-pro"
+    assert str(settings.base_url) == "https://integrate.api.nvidia.com/v1"
+    assert settings.timeout == 45.5
+
+
+def test_nvidia_nim_settings_reject_missing_api_key(monkeypatch):
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+
+    with pytest.raises(ValidationError):
+        NvidiaNimSettings(_env_file=None)
+
+
+def test_nvidia_nim_settings_reject_invalid_environment_values(monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-api-key")
+    monkeypatch.setenv("NVIDIA_TIMEOUT", "nan")
+
+    with pytest.raises(ValidationError):
+        NvidiaNimSettings(_env_file=None)
+
+
+def test_nvidia_nim_settings_reject_insecure_remote_endpoint(monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-api-key")
+    monkeypatch.setenv("NVIDIA_BASE_URL", "http://nim.example.test/v1")
+
+    with pytest.raises(ValidationError):
+        NvidiaNimSettings(_env_file=None)
+
+
+def test_ai_provider_settings_default_to_ollama_and_allow_nvidia(monkeypatch):
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
+    assert AIProviderSettings(_env_file=None).provider == "ollama"
+
+    monkeypatch.setenv("AI_PROVIDER", "nvidia")
+    assert AIProviderSettings(_env_file=None).provider == "nvidia"
+
+
+def test_ai_provider_settings_reject_unknown_provider(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "unknown")
+
+    with pytest.raises(ValidationError):
+        AIProviderSettings(_env_file=None)

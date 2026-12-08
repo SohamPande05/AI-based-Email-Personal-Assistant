@@ -39,14 +39,115 @@ def isolated_sqlite_repository(monkeypatch):
     engine.dispose()
 
 
-def make_email() -> Email:
+def make_email(email_id: str = "email-1") -> Email:
     return Email(
-        id="email-1",
+        id=email_id,
         sender="sender@example.com",
         subject="Subject",
         received_at=datetime.now(timezone.utc),
         body="Test body",
     )
+
+
+def test_email_analyses_run_with_bounded_concurrency(monkeypatch):
+    emails = [make_email(f"email-{index}") for index in range(7)]
+    active = 0
+    maximum_active = 0
+    reported_ids = []
+    generate_daily_report = email_report.generate_daily_report
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None, **kwargs: emails,
+    )
+
+    def generate_report(analyses):
+        reported_ids.extend(analysis.email_id for analysis in analyses)
+        return generate_daily_report(analyses)
+
+    async def analyze(email):
+        nonlocal active, maximum_active
+        active += 1
+        maximum_active = max(maximum_active, active)
+        try:
+            await asyncio.sleep(0.01)
+            return EmailAnalysis(
+                email_id=email.id,
+                summary="A test analysis.",
+                category="work",
+                is_important=False,
+                priority="low",
+            )
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(email_report, "analyze_email", analyze)
+    monkeypatch.setattr(email_report, "generate_daily_report", generate_report)
+
+    report = asyncio.run(email_report.generate_report())
+
+    assert maximum_active == email_report.MAX_CONCURRENT_EMAIL_ANALYSES
+    assert report.total_emails == len(emails)
+    assert reported_ids == [email.id for email in emails]
+    saved_history = email_report.create_repository_from_env().get_daily_history(
+        "test-mailbox",
+        datetime.now(timezone.utc).date(),
+    )
+    assert saved_history is not None
+    assert saved_history["status"] == "completed"
+    assert saved_history["total_emails"] == len(emails)
+    assert set(saved_history["report"]) == {
+        "important_updates",
+        "priority_emails",
+        "action_items",
+        "deadlines",
+        "events",
+    }
+
+
+def test_stream_saves_partial_daily_history(monkeypatch):
+    emails = [make_email("email-success"), make_email("email-failure")]
+
+    async def analyze(email):
+        if email.id == "email-failure":
+            raise EmailAnalysisError("model unavailable")
+        return EmailAnalysis(
+            email_id=email.id,
+            summary="A successful analysis.",
+            category="work",
+            is_important=True,
+            priority="high",
+        )
+
+    monkeypatch.setattr(
+        email_report,
+        "load_emails",
+        lambda selected_date=None, **kwargs: emails,
+    )
+    monkeypatch.setattr(email_report, "analyze_email", analyze)
+
+    async def collect_events():
+        return [
+            event
+            async for event in email_report.stream_report_events()
+        ]
+
+    events = asyncio.run(collect_events())
+
+    completed = next(
+        event
+        for event in events
+        if isinstance(event, email_report.WorkflowCompleted)
+    )
+    saved_history = email_report.create_repository_from_env().get_daily_history(
+        "test-mailbox",
+        datetime.now(timezone.utc).date(),
+    )
+    assert completed.successful == 1
+    assert completed.failed == 1
+    assert saved_history is not None
+    assert saved_history["status"] == "partial"
+    assert len(saved_history["report"]["important_updates"]) == 1
 
 
 def test_process_all_emails_reports_load_failure(monkeypatch):
