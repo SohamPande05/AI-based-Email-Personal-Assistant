@@ -295,17 +295,26 @@ authentication cookies with `Secure`; trust forwarded headers only from the
 proxy's known IP addresses. Verify callback, HTTPS, host validation, and cookie
 behavior in the deployed environment before allowing public access.
 
-### Deploy the Streamlit UI on Community Cloud
+### Deploy the Streamlit UI on Render
 
-The Streamlit Community Cloud app should use `UI/streamlit_app.py` as its
-entrypoint. Choose the app subdomain `email-personal-assistant` so the URL is
-`https://email-personal-assistant.streamlit.app`; `.streamlit/config.toml`
-allows that exact origin and hostname. If you choose another subdomain, update
-that file to the exact origin and hostname before deploying.
+Create a Render Web Service from this repository's `main` branch, using
+`UI/streamlit_app.py` as the entrypoint. Set the build command to
+`pip install -r requirements.txt` and the start command to:
 
-In the Community Cloud app's **Advanced settings → Secrets**, add the
-production settings as top-level TOML keys. The UI loads these settings from
-`st.secrets`; the API's own settings remain Vercel environment variables:
+```sh
+cp /etc/secrets/secrets.toml .streamlit/secrets.toml && streamlit run UI/streamlit_app.py --server.address 0.0.0.0 --server.port $PORT
+```
+
+In Render **Environment → Secret Files**, create `secrets.toml` with the
+production settings below. Render mounts it at `/etc/secrets/secrets.toml`; the
+start command copies it into Streamlit's expected location. The UI loads these
+settings from `st.secrets`; the API's own settings remain Vercel environment
+variables.
+
+The current exact CORS origin and allowed host are configured for
+`https://ai-based-email-personal-assistant.onrender.com` in
+`.streamlit/config.toml`. If Render assigns a different service URL, update
+that file to the exact origin and hostname, and update the Clerk URLs below.
 
 ```toml
 APP_ENV = "production"
@@ -315,12 +324,12 @@ API_TRUSTED_HOSTS = ["<your-vercel-api-host>"]
 CLERK_ISSUER = "https://<your-clerk-issuer>"
 CLERK_JWKS_URL = "https://<your-clerk-jwks-url>"
 CLERK_AUDIENCE = "<your-clerk-oauth-client-id>"
-CLERK_AUTHORIZED_PARTIES = ["https://email-personal-assistant.streamlit.app"]
+CLERK_AUTHORIZED_PARTIES = ["https://ai-based-email-personal-assistant.onrender.com"]
 CLERK_USER_PROFILE_URL = "https://<your-clerk-account-portal>/user"
-CLERK_STREAMLIT_RETURN_URL = "https://email-personal-assistant.streamlit.app"
+CLERK_STREAMLIT_RETURN_URL = "https://ai-based-email-personal-assistant.onrender.com"
 
 [auth]
-redirect_uri = "https://email-personal-assistant.streamlit.app/oauth2callback"
+redirect_uri = "https://ai-based-email-personal-assistant.onrender.com/oauth2callback"
 cookie_secret = "<persistent-random-secret-at-least-32-bytes>"
 expose_tokens = ["id"]
 
@@ -331,9 +340,9 @@ server_metadata_url = "https://<your-clerk-issuer>/.well-known/openid-configurat
 client_kwargs = { prompt = "login" }
 ```
 
-Keep the Clerk client secret and cookie secret in Community Cloud Secrets, not
-in the repository. The frontend can be deployed before the API; report and
-Gmail requests will work after `API_BASE_URL` points to the deployed Vercel API.
+Keep the Clerk client secret and cookie secret in Render Secret Files, not in
+the repository. The frontend can be deployed before the API; report and Gmail
+requests will work after `API_BASE_URL` points to the deployed Vercel API.
 
 ### Deploy the FastAPI API on Vercel
 

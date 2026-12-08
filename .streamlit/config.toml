@@ -5,9 +5,9 @@ showErrorDetails = "none"
 enableCORS = true
 corsAllowedOrigins = [
   "http://localhost:8501",
-  "https://email-personal-assistant.streamlit.app",
+  "https://ai-based-email-personal-assistant.onrender.com",
 ]
-allowedHosts = ["localhost", "email-personal-assistant.streamlit.app"]
+allowedHosts = ["localhost", "ai-based-email-personal-assistant.onrender.com"]
 enableXsrfProtection = true
 xsrfCookieSameSite = "lax"
 enableStaticServing = false
