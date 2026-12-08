@@ -7,6 +7,8 @@ from urllib.parse import urlencode, urlparse
 
 import requests
 
+from app.settings import AuthSettings
+
 
 class StreamlitAuthError(ValueError):
     """Raised when the Streamlit OIDC session is missing required data."""
@@ -14,6 +16,33 @@ class StreamlitAuthError(ValueError):
 
 class StreamlitSessionExpired(StreamlitAuthError):
     """Raised when the current OIDC identity token has expired."""
+
+
+_STREAMLIT_AUTH_SETTING_FIELDS = {
+    "APP_ENV": "app_env",
+    "AUTH_MODE": "auth_mode",
+    "GMAIL_LOCAL_OAUTH_ENABLED": "gmail_local_oauth_enabled",
+    "API_BASE_URL": "api_base_url",
+    "API_TRUSTED_HOSTS": "api_trusted_hosts",
+    "CLERK_ISSUER": "clerk_issuer",
+    "CLERK_JWKS_URL": "clerk_jwks_url",
+    "CLERK_AUDIENCE": "clerk_audience",
+    "CLERK_AUTHORIZED_PARTIES": "clerk_authorized_parties",
+    "CLERK_USER_PROFILE_URL": "clerk_user_profile_url",
+    "CLERK_STREAMLIT_RETURN_URL": "clerk_streamlit_return_url",
+}
+
+
+def load_streamlit_auth_settings(
+    secrets: Mapping[str, Any],
+) -> AuthSettings:
+    """Load app settings from Streamlit secrets, falling back to environment."""
+    overrides = {
+        field: secrets[key]
+        for key, field in _STREAMLIT_AUTH_SETTING_FIELDS.items()
+        if key in secrets
+    }
+    return AuthSettings(**overrides)
 
 
 def get_oidc_profile(user: object) -> tuple[str | None, str | None]:

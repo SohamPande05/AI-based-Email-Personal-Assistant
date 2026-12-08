@@ -23,6 +23,7 @@ from UI.auth import (
     fetch_gmail_authorization_status,
     get_oidc_id_token,
     get_oidc_profile,
+    load_streamlit_auth_settings,
     report_api_headers,
     validate_oidc_auth_configuration,
     validate_streamlit_deployment_security,
@@ -78,6 +79,35 @@ def test_oidc_configuration_accepts_complete_local_settings():
                 ),
             },
         }
+    )
+
+
+def test_streamlit_auth_settings_load_from_top_level_secrets():
+    settings = load_streamlit_auth_settings(
+        {
+            "APP_ENV": "production",
+            "AUTH_MODE": "clerk",
+            "API_BASE_URL": "https://email-assistant.vercel.app",
+            "API_TRUSTED_HOSTS": ["email-assistant.vercel.app"],
+            "CLERK_ISSUER": "https://clerk.example.test",
+            "CLERK_JWKS_URL": "https://clerk.example.test/.well-known/jwks.json",
+            "CLERK_AUDIENCE": "clerk-client-id",
+            "CLERK_AUTHORIZED_PARTIES": [
+                "https://email-personal-assistant.streamlit.app"
+            ],
+            "CLERK_USER_PROFILE_URL": "https://clerk.example.test/user",
+            "CLERK_STREAMLIT_RETURN_URL": (
+                "https://email-personal-assistant.streamlit.app"
+            ),
+        }
+    )
+
+    assert settings.app_env == "production"
+    assert settings.auth_mode == "clerk"
+    assert str(settings.api_base_url) == "https://email-assistant.vercel.app/"
+    assert settings.api_trusted_hosts == ["email-assistant.vercel.app"]
+    assert str(settings.clerk_streamlit_return_url) == (
+        "https://email-personal-assistant.streamlit.app/"
     )
 
 

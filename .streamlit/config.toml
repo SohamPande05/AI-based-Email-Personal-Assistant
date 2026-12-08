@@ -3,8 +3,11 @@ showErrorDetails = "none"
 
 [server]
 enableCORS = true
-corsAllowedOrigins = []
-allowedHosts = []
+corsAllowedOrigins = [
+  "http://localhost:8501",
+  "https://email-personal-assistant.streamlit.app",
+]
+allowedHosts = ["localhost", "email-personal-assistant.streamlit.app"]
 enableXsrfProtection = true
 xsrfCookieSameSite = "lax"
 enableStaticServing = false

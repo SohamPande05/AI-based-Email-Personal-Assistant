@@ -17,12 +17,12 @@ from UI.auth import (
     fetch_gmail_authorization_status,
     get_oidc_id_token,
     get_oidc_profile,
+    load_streamlit_auth_settings,
     report_api_headers,
     validate_oidc_auth_configuration,
     validate_streamlit_deployment_security,
 )
 from app.logging_config import configure_logging
-from app.settings import AuthSettings
 from app.services.sse_protocol import validate_sse_event
 
 configure_logging()
@@ -44,7 +44,11 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-auth_settings = AuthSettings()
+try:
+    app_secrets = st.secrets
+except StreamlitSecretNotFoundError:
+    app_secrets = {}
+auth_settings = load_streamlit_auth_settings(app_secrets)
 API_BASE_URL = str(auth_settings.api_base_url).rstrip("/")
 API_URL = f"{API_BASE_URL}/daily-report/stream"
 api_id_token = None

@@ -295,6 +295,46 @@ authentication cookies with `Secure`; trust forwarded headers only from the
 proxy's known IP addresses. Verify callback, HTTPS, host validation, and cookie
 behavior in the deployed environment before allowing public access.
 
+### Deploy the Streamlit UI on Community Cloud
+
+The Streamlit Community Cloud app should use `UI/streamlit_app.py` as its
+entrypoint. Choose the app subdomain `email-personal-assistant` so the URL is
+`https://email-personal-assistant.streamlit.app`; `.streamlit/config.toml`
+allows that exact origin and hostname. If you choose another subdomain, update
+that file to the exact origin and hostname before deploying.
+
+In the Community Cloud app's **Advanced settings → Secrets**, add the
+production settings as top-level TOML keys. The UI loads these settings from
+`st.secrets`; the API's own settings remain Vercel environment variables:
+
+```toml
+APP_ENV = "production"
+AUTH_MODE = "clerk"
+API_BASE_URL = "https://<your-vercel-api-host>"
+API_TRUSTED_HOSTS = ["<your-vercel-api-host>"]
+CLERK_ISSUER = "https://<your-clerk-issuer>"
+CLERK_JWKS_URL = "https://<your-clerk-jwks-url>"
+CLERK_AUDIENCE = "<your-clerk-oauth-client-id>"
+CLERK_AUTHORIZED_PARTIES = ["https://email-personal-assistant.streamlit.app"]
+CLERK_USER_PROFILE_URL = "https://<your-clerk-account-portal>/user"
+CLERK_STREAMLIT_RETURN_URL = "https://email-personal-assistant.streamlit.app"
+
+[auth]
+redirect_uri = "https://email-personal-assistant.streamlit.app/oauth2callback"
+cookie_secret = "<persistent-random-secret-at-least-32-bytes>"
+expose_tokens = ["id"]
+
+[auth.clerk]
+client_id = "<your-clerk-oauth-client-id>"
+client_secret = "<your-clerk-oauth-client-secret>"
+server_metadata_url = "https://<your-clerk-issuer>/.well-known/openid-configuration"
+client_kwargs = { prompt = "login" }
+```
+
+Keep the Clerk client secret and cookie secret in Community Cloud Secrets, not
+in the repository. The frontend can be deployed before the API; report and
+Gmail requests will work after `API_BASE_URL` points to the deployed Vercel API.
+
 ### Deploy the FastAPI API on Vercel
 
 Vercel deploys the FastAPI application as Python Functions; it does not run the
