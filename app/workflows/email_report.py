@@ -340,7 +340,8 @@ async def _iter_report_events(
     request_start = time.perf_counter()
     load_start = time.perf_counter()
     try:
-        context = _prepare_run(
+        context = await asyncio.to_thread(
+            _prepare_run,
             selected_date,
             gmail_access_token=gmail_access_token,
             allow_local_gmail_oauth=allow_local_gmail_oauth,

@@ -1,5 +1,6 @@
 '''Tests Pydantic email and analysis models for correct validation.'''
 import json
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 
@@ -261,6 +262,7 @@ def test_api_does_not_enable_cross_origin_browser_access():
 
 
 def test_app_lifespan_creates_and_closes_model_runtime(monkeypatch):
+    monkeypatch.delenv("GMAIL_LOCAL_OAUTH_ENABLED", raising=False)
     lifecycle = []
     runtime = object()
     observed_runtimes = []
@@ -296,6 +298,7 @@ def test_app_lifespan_creates_and_closes_model_runtime(monkeypatch):
 
     with TestClient(app) as lifespan_client:
         assert app.state.email_analysis_runtime is runtime
+        assert not hasattr(app.state, "email_polling_task")
         response = lifespan_client.get("/daily-report")
         assert response.status_code == 200
         assert response.json() == {"ready": True}
@@ -304,6 +307,39 @@ def test_app_lifespan_creates_and_closes_model_runtime(monkeypatch):
 
     assert lifecycle == ["created", "closed"]
     assert not hasattr(app.state, "email_analysis_runtime")
+
+
+def test_app_lifespan_runs_local_worker_only_when_local_oauth_enabled(
+    monkeypatch,
+):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("AUTH_MODE", "development")
+    monkeypatch.setenv("GMAIL_LOCAL_OAUTH_ENABLED", "true")
+    runtime = object()
+    lifecycle = []
+
+    @asynccontextmanager
+    async def fake_open_runtime():
+        yield runtime
+
+    async def fake_worker(analysis_runtime):
+        assert analysis_runtime is runtime
+        lifecycle.append("started")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            lifecycle.append("stopped")
+
+    monkeypatch.setattr(main_module, "open_email_analysis_runtime", fake_open_runtime)
+    monkeypatch.setattr(main_module, "run_local_email_polling_worker", fake_worker)
+
+    with TestClient(app) as lifespan_client:
+        assert lifespan_client.get("/").status_code == 200
+        assert lifecycle == ["started"]
+        assert app.state.email_polling_task is not None
+
+    assert lifecycle == ["started", "stopped"]
+    assert not hasattr(app.state, "email_polling_task")
 
 
 def test_clerk_lifespan_configures_and_clears_token_verifier(monkeypatch):
@@ -548,13 +584,14 @@ def test_authenticated_clerk_user_can_access_daily_report(monkeypatch):
 def test_report_routes_reject_invalid_clerk_token(monkeypatch):
     set_clerk_auth_mode(monkeypatch)
 
-    response = client.get(
-        "/daily-report/stream",
-        headers={"Authorization": "Bearer invalid-test-token"},
-    )
+    for path in ("/daily-report/stream", "/daily-report/analyses"):
+        response = client.get(
+            path,
+            headers={"Authorization": "Bearer invalid-test-token"},
+        )
 
-    assert response.status_code == 401
-    assert response.headers["www-authenticate"] == "Bearer"
+        assert response.status_code == 401
+        assert response.headers["www-authenticate"] == "Bearer"
 
 
 def test_authenticated_clerk_user_can_access_report_stream(monkeypatch):
@@ -813,6 +850,41 @@ def test_daily_history_endpoints_return_saved_reports_for_the_owner():
     assert client.get(
         f"/daily-report/history/{(report_date - timedelta(days=1)).isoformat()}"
     ).status_code == 404
+
+
+def test_saved_daily_analyses_endpoint_reads_database_without_processing(
+    monkeypatch,
+):
+    repository = email_report.create_repository_from_env()
+    email = make_email("saved-message")
+    run_id, records = repository.start_run("test-mailbox", [email])
+    record = records[email.id]
+    attempt_id = repository.mark_processing(run_id, record.id)
+    assert attempt_id is not None
+    repository.mark_processed(
+        run_id,
+        record.id,
+        attempt_id,
+        make_analysis(email.id),
+    )
+    repository.finish_run(run_id)
+
+    def unexpected_processing(*args, **kwargs):
+        raise AssertionError("The saved-analyses endpoint must not process Gmail.")
+
+    monkeypatch.setattr(email_report, "load_emails", unexpected_processing)
+    monkeypatch.setattr(email_report, "analyze_email", unexpected_processing)
+
+    response = client.get("/daily-report/analyses?date=2026-10-15")
+
+    assert response.status_code == 200
+    assert response.json()["date"] == "2026-10-15"
+    assert response.json()["total_emails"] == 1
+    assert response.json()["emails"][0]["email"]["subject"] == (
+        "Subject saved-message"
+    )
+    assert response.json()["emails"][0]["analysis"]["summary"] == "A test email."
+    assert response.json()["report"]["total_emails"] == 1
 
 
 def test_clerk_history_endpoints_are_isolated_by_mailbox(monkeypatch):

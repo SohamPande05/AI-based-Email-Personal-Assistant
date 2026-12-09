@@ -1,5 +1,6 @@
 """Clerk bearer-token verification and trusted subject dependency."""
 
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Protocol
 
@@ -12,6 +13,8 @@ from app.settings import AuthSettings
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
+logger = logging.getLogger(__name__)
+JWT_CLOCK_SKEW_SECONDS = 30
 
 
 class SigningKeyProvider(Protocol):
@@ -49,6 +52,10 @@ class ClerkTokenVerifier:
         except PyJWKClientConnectionError as exc:
             raise IdentityProviderUnavailable from exc
         except (PyJWKClientError, jwt.PyJWTError) as exc:
+            logger.warning(
+                "Clerk signing-key lookup rejected bearer token; error_type=%s.",
+                type(exc).__name__,
+            )
             raise InvalidBearerToken from exc
 
         try:
@@ -58,11 +65,16 @@ class ClerkTokenVerifier:
                 algorithms=["RS256"],
                 issuer=str(self._settings.clerk_issuer).rstrip("/"),
                 audience=self._settings.clerk_audience,
+                leeway=JWT_CLOCK_SKEW_SECONDS,
                 options={
                     "require": ["aud", "exp", "iss", "sub"],
                 },
             )
         except jwt.PyJWTError as exc:
+            logger.warning(
+                "Clerk JWT validation rejected bearer token; error_type=%s.",
+                type(exc).__name__,
+            )
             raise InvalidBearerToken from exc
 
         subject = claims.get("sub")
@@ -71,6 +83,7 @@ class ClerkTokenVerifier:
             or not subject
             or subject != subject.strip()
         ):
+            logger.warning("Clerk JWT validation rejected invalid subject claim.")
             raise InvalidBearerToken
 
         authorized_party = claims.get("azp")
@@ -86,8 +99,15 @@ class ClerkTokenVerifier:
                     and authorized_party != self._settings.clerk_audience
                 )
             ):
+                logger.warning(
+                    "Clerk JWT validation rejected authorized-party claim."
+                )
                 raise InvalidBearerToken
         elif isinstance(claims["aud"], list) and len(claims["aud"]) > 1:
+            logger.warning(
+                "Clerk JWT validation rejected ambiguous audience without "
+                "authorized-party claim."
+            )
             raise InvalidBearerToken
 
         return subject

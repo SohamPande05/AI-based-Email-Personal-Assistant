@@ -1,7 +1,6 @@
-"""Email Personal Assistant — Email Command Center Streamlit UI. Keeps the existing FastAPI SSE contract at /daily-report/stream."""
+"""Email Personal Assistant — Email Command Center Streamlit UI."""
 
 from html import escape
-import json
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +29,6 @@ from UI.auth import (
     validate_streamlit_deployment_security,
 )
 from app.logging_config import configure_logging
-from app.services.sse_protocol import validate_sse_event
 
 configure_logging()
 
@@ -57,7 +55,7 @@ except StreamlitSecretNotFoundError:
     app_secrets = {}
 auth_settings = load_streamlit_auth_settings(app_secrets)
 API_BASE_URL = str(auth_settings.api_base_url).rstrip("/")
-API_URL = f"{API_BASE_URL}/daily-report/stream"
+ANALYSES_API_URL = f"{API_BASE_URL}/daily-report/analyses"
 api_id_token = None
 if auth_settings.app_env == "production":
     try:
@@ -291,7 +289,7 @@ dark_mode = st.sidebar.toggle(
     key="dark_mode",
     disabled=st.session_state.report_in_progress,
     help=(
-        "Theme changes are unavailable while the report is processing."
+        "Theme changes are unavailable while saved analyses are loading."
         if st.session_state.report_in_progress
         else None
     ),
@@ -440,29 +438,6 @@ def get_report_count(report: object, key: str, default: int = 0) -> int:
     return value
 
 
-def render_processing_result(slot, result: dict) -> None:
-    with slot.container():
-        if result["type"] == "email_error":
-            st.warning(f"Could not analyze '{result['subject']}': {result['message']}")
-            st.caption(f"Email {result['current']} of {result['total']}")
-            return
-
-        with st.container(border=True):
-            st.markdown(f"**{result['subject']}**")
-            st.markdown(
-                f'<span class="priority-badge priority-{result["priority"]}">'
-                f'{result["priority"].upper()} PRIORITY</span>',
-                unsafe_allow_html=True,
-            )
-            st.write(result["summary"])
-            if result["action_items"]:
-                st.caption("Action items identified")
-                for task_item in result["action_items"]:
-                    task = normalize_record(task_item).get("task", task_item)
-                    st.write(f"- {task}")
-            st.caption(f"Email {result['current']} of {result['total']}")
-
-
 def as_list(value: object) -> list:
     if value is None:
         return []
@@ -551,185 +526,56 @@ def render_overview(
 
 
 # =========================================================
-# SSE stream — same endpoint and event contract
+# Saved daily analyses
 # =========================================================
 def get_daily_report(
-    overview_slot,
     *,
     id_token: str | None = None,
 ) -> dict:
-    progress = st.progress(0)
-    status = st.empty()
-    inbox_section = st.empty()
-    with inbox_section.container():
-        section_heading(
-            "Processing inbox",
-            "Results are numbered in inbox order and appear as each analysis finishes.",
-        )
-        live_results = st.container()
-    email_result_slots = []
-    final_report = None
-    inbox_results = []
-    total = 0
-    processed = 0
-    successful = 0
-    priority_count = 0
-    open_actions = 0
-    event_count = 0
-
     with requests.get(
-        API_URL,
+        ANALYSES_API_URL,
         params={"date": datetime.now(timezone.utc).date().isoformat()},
-        stream=True,
-        timeout=(CONNECT_TIMEOUT, None),
+        timeout=(CONNECT_TIMEOUT, 30),
         headers=report_api_headers(id_token),
     ) as response:
         response.raise_for_status()
-        response.encoding = "utf-8"
-        for line in response.iter_lines(decode_unicode=True):
-            # SSE keep-alive comments and blank lines are not JSON events.
-            if not line or not isinstance(line, str) or line.startswith(":") or not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if not payload:
-                continue
-            try:
-                event = validate_sse_event(json.loads(payload))
-            except json.JSONDecodeError as exc:
-                raise ValueError("Received invalid JSON from the streaming API.") from exc
 
-            event_type = event.get("type")
-            if event_type == "started":
-                # Initialize counts and show the report's total email count.
-                total = event.get("total", 0)
-                with live_results:
-                    email_result_slots = [st.empty() for _ in range(total)]
-                status.info(f"Processing {total} emails.")
-                progress.progress(0)
-                render_overview(
-                    overview_slot,
-                    successful=successful,
-                    total=total,
-                    processed=processed,
-                    priority_count=priority_count,
-                    open_actions=open_actions,
-                    event_count=event_count,
-                )
-            elif event_type == "progress":
-                # Progress events arrive before analysis finishes for each email.
-                total = event.get("total", total)
-                current = event.get("current", processed)
-                subject = event.get("subject", "Email")
-                status.info(f"Analyzing email {current} of {total}: {subject}")
-                progress.progress(min(processed / total, 1.0) if total else 0)
-            elif event_type == "email_completed":
-                # Add this result immediately, then refresh live dashboard metrics.
-                processed += 1
-                total = event.get("total", total)
-                analysis = event.get("analysis") or {}
-                successful += 1
-                if str(analysis.get("priority", "medium")).lower() in {"high", "medium"}:
-                    priority_count += 1
-                tasks = as_list(analysis.get("action_items", []))
-                open_actions += len(tasks)
-                event_count += len(as_list(analysis.get("events", [])))
-                subject = event.get("subject", "Email")
-                priority = str(analysis.get("priority", "medium")).lower()
-                if priority not in {"high", "medium", "low"}:
-                    priority = "medium"
-                result = {
-                    "type": "email_completed",
-                    "subject": subject,
-                    "priority": priority,
-                    "summary": analysis.get("summary") or "No summary available",
-                    "action_items": tasks,
-                    "current": event.get("current", processed),
-                    "total": total,
-                }
-                inbox_results.append(result)
-                current = result["current"]
-                if current < 1 or current > len(email_result_slots):
-                    raise ValueError(
-                        "Received an email result with an invalid inbox position."
-                    )
-                render_processing_result(email_result_slots[current - 1], result)
-                progress.progress(min(processed / total, 1.0) if total else 0)
-                status.info(f"Analyzed {processed} of {total} emails.")
-                render_overview(
-                    overview_slot,
-                    successful=successful,
-                    total=total,
-                    processed=processed,
-                    priority_count=priority_count,
-                    open_actions=open_actions,
-                    event_count=event_count,
-                )
-            elif event_type == "email_error":
-                # Failed messages count as processed, but not successful analyses.
-                processed += 1
-                total = event.get("total", total)
-                result = {
-                    "type": "email_error",
-                    "subject": event.get("subject", "Email"),
-                    "message": event.get("message", "Unknown error"),
-                    "current": event.get("current", processed),
-                    "total": total,
-                }
-                inbox_results.append(result)
-                current = result["current"]
-                if current < 1 or current > len(email_result_slots):
-                    raise ValueError(
-                        "Received an email error with an invalid inbox position."
-                    )
-                render_processing_result(email_result_slots[current - 1], result)
-                status.warning(f"Could not analyze '{result['subject']}': {result['message']}")
-                progress.progress(min(processed / total, 1.0) if total else 0)
-                render_overview(
-                    overview_slot,
-                    successful=successful,
-                    total=total,
-                    processed=processed,
-                    priority_count=priority_count,
-                    open_actions=open_actions,
-                    event_count=event_count,
-                )
-            elif event_type == "completed":
-                # Keep the final backend report as the source of truth for totals.
-                final_report = event.get("report")
-                progress.progress(1.0)
-                if event.get("status") == "partial":
-                    status.warning(
-                        f"Report generated with {event.get('failed', 0)} email(s) "
-                        "that could not be analyzed."
-                    )
-                else:
-                    status.success("Daily report generated successfully.")
-                if isinstance(final_report, dict):
-                    report_total = get_report_count(final_report, "total_emails", successful)
-                    report_priorities = as_list(get_report_value(final_report, "priority_emails", []))
-                    report_actions = as_list(get_report_value(final_report, "action_items", []))
-                    report_events = as_list(get_report_value(final_report, "events", []))
-                    render_overview(
-                        overview_slot,
-                        successful=report_total,
-                        total=total,
-                        processed=processed,
-                        priority_count=len(report_priorities),
-                        open_actions=len(report_actions),
-                        event_count=len(report_events),
-                        complete=True,
-                    )
-            elif event_type == "error":
-                raise RuntimeError(event.get("message", "Report generation failed."))
+        payload = response.json()
 
-    if not isinstance(final_report, dict):
-        raise ValueError("The stream ended before a valid final report was received.")
+    if not isinstance(payload, dict):
+        raise ValueError("The saved-analyses API returned an invalid response.")
+    report = payload.get("report")
+    emails = payload.get("emails")
+    if not isinstance(report, dict) or not isinstance(emails, list):
+        raise ValueError("The saved-analyses API response is missing report data.")
 
-    inbox_section.empty()
-    # Save per-email results so Streamlit reruns can render them without reconnecting.
-    inbox_results.sort(key=lambda result: result["current"])
+    total = len(emails)
+    if get_report_count(report, "total_emails") != total:
+        raise ValueError("The saved-analyses API returned inconsistent email counts.")
+
+    inbox_results = []
+    for index, item in enumerate(emails, start=1):
+        if not isinstance(item, dict):
+            raise ValueError("The saved-analyses API returned an invalid email record.")
+        email = item.get("email")
+        analysis = item.get("analysis")
+        if not isinstance(email, dict) or not isinstance(analysis, dict):
+            raise ValueError("The saved-analyses API returned an incomplete email record.")
+        priority = analysis.get("priority", "medium")
+        if priority not in {"high", "medium", "low"}:
+            raise ValueError("The saved-analyses API returned an invalid priority.")
+        inbox_results.append({
+            "type": "email_completed",
+            "subject": email.get("subject") or "Email",
+            "priority": priority,
+            "summary": analysis.get("summary") or "No summary available",
+            "action_items": as_list(analysis.get("action_items", [])),
+            "current": index,
+            "total": total,
+        })
+
     st.session_state.processing_inbox_results = inbox_results
-    return final_report
+    return report
 
 
 def _get_history_payload(path: str, id_token: str | None) -> dict:
@@ -1023,17 +869,15 @@ else:
 # Generate or reuse report
 # =========================================================
 if st.session_state.report_in_progress:
-    # Streamlit reruns this script after interactions; reuse a saved report until refresh.
     try:
-        with st.spinner("Connecting to the email processing pipeline…"):
+        with st.spinner("Loading saved email analyses…"):
             st.session_state.daily_report = get_daily_report(
-                overview_slot,
                 id_token=api_id_token,
             )
     except requests.exceptions.ConnectionError:
         st.session_state.report_error = "Unable to connect to FastAPI. Make sure the backend is running at http://127.0.0.1:8000."
     except requests.exceptions.Timeout:
-        st.session_state.report_error = "The connection timed out. Check the FastAPI and Ollama logs."
+        st.session_state.report_error = "The connection timed out. Check that FastAPI is running and the database is available."
     except requests.exceptions.HTTPError as exc:
         if (
             api_id_token is not None
@@ -1048,19 +892,19 @@ if st.session_state.report_in_progress:
     except requests.exceptions.RequestException as exc:
         st.session_state.report_error = f"Could not connect to the backend: {exc}"
     except (ValueError, TypeError, AttributeError, RuntimeError) as exc:
-        st.session_state.report_error = f"Could not generate the report: {exc}"
+        st.session_state.report_error = f"Could not load saved analyses: {exc}"
     finally:
         st.session_state.report_in_progress = False
         st.rerun()
 
 if "report_error" in st.session_state:
     st.error(st.session_state.report_error)
-    st.info("Resolve the issue, then use **Refresh report** to try again.")
+    st.info("Resolve the issue, then use **Refresh** to try again.")
 elif "daily_report" in st.session_state:
     st.markdown('<div id="processing-inbox"></div>', unsafe_allow_html=True)
-    with st.expander("Processing inbox", expanded=False):
+    with st.expander("Analyzed emails", expanded=False):
         st.markdown(
-            "Results are numbered in inbox order and appear as each analysis finishes."
+            "Saved analyses for emails received today (UTC). Refresh to check for updates."
         )
         for result in st.session_state.get("processing_inbox_results", []):
             if result["type"] == "email_error":

@@ -9,7 +9,7 @@ from typing import Iterable
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.db.models import (
     AnalysisRecord,
@@ -72,6 +72,12 @@ def _date_reference_payloads(
         )
         for index, phrase in enumerate(legacy_phrases)
     ]
+
+
+def _utc_isoformat(value: datetime) -> str:
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
 
 
 class EmailRepository:
@@ -273,6 +279,10 @@ class EmailRepository:
                 select(AnalysisRecord)
                 .join(EmailRecord, AnalysisRecord.email_id == EmailRecord.id)
                 .join(MailboxRecord, EmailRecord.mailbox_id == MailboxRecord.id)
+                .options(
+                    selectinload(AnalysisRecord.email),
+                    selectinload(AnalysisRecord.tasks),
+                )
                 .where(
                     AnalysisRecord.email_id == email_record_id,
                     MailboxRecord.account_key == mailbox_key,
@@ -280,44 +290,82 @@ class EmailRepository:
             )
             if record is None:
                 return None
-            # Convert persistence models back to the Pydantic shape used by the app.
-            return EmailAnalysis(
-                email_id=record.email.source_message_id,
-                summary=record.summary,
-                category=record.category, # type: ignore
-                is_important=record.is_important,
-                priority=record.priority, # type: ignore
-                action_items=[
-                    ActionItem(
-                        task=task.description,
-                        deadline=task.deadline,
-                        structured_deadline=(
-                            DateReference.model_validate(task.structured_deadline)
-                            if task.structured_deadline is not None
-                            else (
-                                DateReference(
-                                    original_phrase=task.deadline,
-                                    resolution_status="unresolved",
-                                )
-                                if task.deadline
-                                else None
-                            )
-                        ),
-                    )
-                    for task in record.tasks
-                ],
-                deadlines=record.deadlines,
-                events=record.events,
-                structured_deadlines=_date_references_from_storage(
-                    record.structured_deadlines,
-                    record.deadlines,
-                ),
-                structured_events=_date_references_from_storage(
-                    record.structured_events,
-                    record.events,
-                ),
-            )
+            return self._analysis_model(record)
 
+    @staticmethod
+    def _analysis_model(record: AnalysisRecord) -> EmailAnalysis:
+        return EmailAnalysis(
+            email_id=record.email.source_message_id,
+            summary=record.summary,
+            category=record.category,  # type: ignore
+            is_important=record.is_important,
+            priority=record.priority,  # type: ignore
+            action_items=[
+                ActionItem(
+                    task=task.description,
+                    deadline=task.deadline,
+                    structured_deadline=(
+                        DateReference.model_validate(task.structured_deadline)
+                        if task.structured_deadline is not None
+                        else (
+                            DateReference(
+                                original_phrase=task.deadline,
+                                resolution_status="unresolved",
+                            )
+                            if task.deadline
+                            else None
+                        )
+                    ),
+                )
+                for task in record.tasks
+            ],
+            deadlines=record.deadlines,
+            events=record.events,
+            structured_deadlines=_date_references_from_storage(
+                record.structured_deadlines,
+                record.deadlines,
+            ),
+            structured_events=_date_references_from_storage(
+                record.structured_events,
+                record.events,
+            ),
+        )
+
+    def list_saved_analyses(
+        self,
+        mailbox_key: str,
+        received_on: date,
+    ) -> list[dict]:
+        day_start = datetime.combine(received_on, datetime.min.time(), timezone.utc)
+        day_end = day_start + timedelta(days=1)
+        with self.session_factory() as session:
+            records = session.scalars(
+                select(AnalysisRecord)
+                .join(EmailRecord, AnalysisRecord.email_id == EmailRecord.id)
+                .join(MailboxRecord, EmailRecord.mailbox_id == MailboxRecord.id)
+                .options(
+                    selectinload(AnalysisRecord.email),
+                    selectinload(AnalysisRecord.tasks),
+                )
+                .where(
+                    MailboxRecord.account_key == mailbox_key,
+                    EmailRecord.received_at >= day_start,
+                    EmailRecord.received_at < day_end,
+                )
+                .order_by(EmailRecord.received_at.desc(), EmailRecord.id)
+            ).all()
+            return [
+                {
+                    "email": {
+                        "email_id": record.email.source_message_id,
+                        "sender": record.email.sender,
+                        "subject": record.email.subject,
+                        "received_at": _utc_isoformat(record.email.received_at),
+                    },
+                    "analysis": self._analysis_model(record).model_dump(mode="json"),
+                }
+                for record in records
+            ]
 
     def mark_processing(
         self,

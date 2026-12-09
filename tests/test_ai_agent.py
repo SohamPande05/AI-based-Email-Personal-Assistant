@@ -452,13 +452,22 @@ def test_analyze_email_wraps_agent_framework_failure(monkeypatch):
 
 
 def test_analyze_email_rejects_missing_structured_result(monkeypatch):
+    attempts = 0
+    sleeps = []
+
+    async def record_sleep(delay):
+        sleeps.append(delay)
+
     class FakeAgent:
         async def run(self, prompt, *, options):
+            nonlocal attempts
             assert prompt
             assert options["response_format"] is EmailAnalysisFields
+            attempts += 1
             return SimpleNamespace(value=None)
 
     monkeypatch.setattr(ai_agent, "create_email_agent", lambda client: FakeAgent())
+    monkeypatch.setattr(ai_agent.asyncio, "sleep", record_sleep)
 
     with pytest.raises(EmailAnalysisError, match="no structured analysis"):
         asyncio.run(
@@ -468,15 +477,27 @@ def test_analyze_email_rejects_missing_structured_result(monkeypatch):
             )
         )
 
+    assert attempts == ai_agent.MAX_ANALYSIS_ATTEMPTS
+    assert sleeps == [0.5, 1.0]
+
 
 def test_analyze_email_validates_model_output(monkeypatch):
+    attempts = 0
+    sleeps = []
+
+    async def record_sleep(delay):
+        sleeps.append(delay)
+
     class FakeAgent:
         async def run(self, prompt, *, options):
+            nonlocal attempts
             assert prompt
             assert options["response_format"] is EmailAnalysisFields
+            attempts += 1
             return SimpleNamespace(value={"email_id": "email-123"})
 
     monkeypatch.setattr(ai_agent, "create_email_agent", lambda client: FakeAgent())
+    monkeypatch.setattr(ai_agent.asyncio, "sleep", record_sleep)
 
     with pytest.raises(EmailAnalysisError, match="invalid analysis") as exc_info:
         asyncio.run(
@@ -487,6 +508,45 @@ def test_analyze_email_validates_model_output(monkeypatch):
         )
 
     assert isinstance(exc_info.value.__cause__, ValidationError)
+    assert attempts == ai_agent.MAX_ANALYSIS_ATTEMPTS
+    assert sleeps == [0.5, 1.0]
+
+
+@pytest.mark.parametrize(
+    "first_value",
+    [None, {"email_id": "email-123"}],
+    ids=["missing-structured-result", "invalid-structured-result"],
+)
+def test_analyze_email_retries_invalid_results_until_success(monkeypatch, first_value):
+    attempts = 0
+    sleeps = []
+    expected = make_analysis_fields()
+
+    async def record_sleep(delay):
+        sleeps.append(delay)
+
+    class FakeAgent:
+        async def run(self, prompt, *, options):
+            nonlocal attempts
+            assert prompt
+            assert options["response_format"] is EmailAnalysisFields
+            attempts += 1
+            value = first_value if attempts == 1 else expected
+            return SimpleNamespace(value=value)
+
+    monkeypatch.setattr(ai_agent, "create_email_agent", lambda client: FakeAgent())
+    monkeypatch.setattr(ai_agent.asyncio, "sleep", record_sleep)
+
+    result = asyncio.run(
+        ai_agent.analyze_email(
+            make_email(),
+            runtime=make_runtime(),
+        )
+    )
+
+    assert result == EmailAnalysis(email_id="email-123", **expected.model_dump())
+    assert attempts == 2
+    assert sleeps == [0.5]
 
 
 def test_analyze_email_retries_framework_failures_with_limit(monkeypatch):

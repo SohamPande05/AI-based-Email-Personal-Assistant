@@ -65,6 +65,15 @@ class EmailAnalysisRuntime:
         return create_email_agent(connector)
 
 
+async def _wait_before_analysis_retry(attempt: int) -> None:
+    logger.warning(
+        "email_analysis_retry attempt=%d/%d",
+        attempt,
+        MAX_ANALYSIS_ATTEMPTS,
+    )
+    await asyncio.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
+
+
 class _ClosableHttpxClient(Protocol):
     async def aclose(self) -> None: ...
 
@@ -301,7 +310,6 @@ async def _analyze_email_with_runtime(
     )
     
     request_start = time.perf_counter()
-    response = None
     attempt = 0
     agent = runtime.create_agent()
 
@@ -331,32 +339,32 @@ async def _analyze_email_with_runtime(
                 )
             )
             if is_retryable and attempt < MAX_ANALYSIS_ATTEMPTS:
-                logger.warning(
-                    "email_analysis_retry attempt=%d/%d",
-                    attempt,
-                    MAX_ANALYSIS_ATTEMPTS,
-                )
-                await asyncio.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
+                await _wait_before_analysis_retry(attempt)
                 continue
 
             raise EmailAnalysisError(
                 f"AI agent failed to analyze email '{email.id}': {exc}"
             ) from exc
-        else:
-            break
 
-    response_value = getattr(response, "value", None)
-    if response_value is None:
-        raise EmailAnalysisError(
-            f"AI agent returned no structured analysis for email '{email.id}'."
-        )
+        response_value = getattr(response, "value", None)
+        if response_value is None:
+            if attempt < MAX_ANALYSIS_ATTEMPTS:
+                await _wait_before_analysis_retry(attempt)
+                continue
+            raise EmailAnalysisError(
+                f"AI agent returned no structured analysis for email '{email.id}'."
+            )
 
-    try:
-        analysis_fields = EmailAnalysisFields.model_validate(response_value)
-    except ValidationError as exc:
-        raise EmailAnalysisError(
-            f"AI agent returned an invalid analysis for email '{email.id}'."
-        ) from exc
+        try:
+            analysis_fields = EmailAnalysisFields.model_validate(response_value)
+        except ValidationError as exc:
+            if attempt < MAX_ANALYSIS_ATTEMPTS:
+                await _wait_before_analysis_retry(attempt)
+                continue
+            raise EmailAnalysisError(
+                f"AI agent returned an invalid analysis for email '{email.id}'."
+            ) from exc
+        break
 
     source_text = f"{email.subject}\n{email.body}"
     analysis_data = analysis_fields.model_dump(exclude={"action_items"})

@@ -1,10 +1,11 @@
 """Defines the FastAPI application and exposes daily email report APIs."""
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
@@ -18,10 +19,12 @@ from app.authentication import ClerkTokenVerifier, get_report_subject
 from app.db.repository import EmailRepository
 from app.db.session import get_database_url
 from app.logging_config import configure_logging
+from app.models.analysis import EmailAnalysis
 from app.services.ai_agent import (
     EmailAnalysisRuntime,
     open_email_analysis_runtime,
 )
+from app.services.email_background_worker import run_local_email_polling_worker
 from app.services.clerk_gmail import (
     ClerkGoogleAccountClient,
     ClerkGoogleAccountConfigurationError,
@@ -33,6 +36,7 @@ from app.services.clerk_gmail import (
     GMAIL_READONLY_SCOPE,
 )
 from app.settings import AuthSettings, ClerkBackendSettings
+from app.services.report_generator import generate_daily_report
 from app.workflows import email_report
 
 
@@ -56,9 +60,19 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     try:
         async with open_email_analysis_runtime() as runtime:
             application.state.email_analysis_runtime = runtime
+            polling_task: asyncio.Task[None] | None = None
+            if auth_settings.gmail_local_oauth_enabled:
+                polling_task = asyncio.create_task(
+                    run_local_email_polling_worker(runtime)
+                )
+                application.state.email_polling_task = polling_task
             try:
                 yield
             finally:
+                if polling_task is not None:
+                    polling_task.cancel()
+                    await asyncio.gather(polling_task, return_exceptions=True)
+                    del application.state.email_polling_task
                 del application.state.email_analysis_runtime
     finally:
         if hasattr(application.state, "clerk_token_verifier"):
@@ -320,6 +334,43 @@ async def get_daily_report_history(
             detail="No saved report exists for that date.",
         )
     return record
+
+
+@app.get("/daily-report/analyses")
+async def list_saved_daily_analyses(
+    selected_date: date | None = Query(default=None, alias="date"),
+    subject: str | None = Depends(get_report_subject),
+):
+    """Return saved per-email analyses without fetching or processing Gmail."""
+    report_date = selected_date or datetime.now(timezone.utc).date()
+    try:
+        mailbox_key = (
+            email_report.mailbox_key_for_subject(subject)
+            if subject is not None
+            else email_report.mailbox_key_from_env()
+        )
+        repository = email_report.create_repository_from_env()
+        emails = repository.list_saved_analyses(mailbox_key, report_date)
+        report = generate_daily_report([
+            EmailAnalysis.model_validate(item["analysis"])
+            for item in emails
+        ])
+    except (email_report.RepositoryConfigurationError, SQLAlchemyError) as exc:
+        logger.error(
+            "Saved email analyses could not be accessed; error_type=%s.",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Saved email analyses could not be accessed.",
+        ) from exc
+
+    return {
+        "date": report_date.isoformat(),
+        "total_emails": len(emails),
+        "emails": emails,
+        "report": report.model_dump(mode="json"),
+    }
 
 
 @app.get("/daily-report")

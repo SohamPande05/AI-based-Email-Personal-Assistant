@@ -127,12 +127,26 @@ def test_oidc_client_id_azp_is_accepted():
     assert response.json() == {"subject": "user_123"}
 
 
+def test_token_with_small_future_issued_at_clock_skew_is_accepted():
+    client, _ = make_test_client()
+    claims = make_claims(iat=datetime.now(timezone.utc) + timedelta(seconds=10))
+
+    response = client.get(
+        "/whoami",
+        headers={"Authorization": f"Bearer {encode_token(claims)}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"subject": "user_123"}
+
+
 @pytest.mark.parametrize(
     "claims",
     [
         make_claims(iss="https://attacker.example.test"),
         make_claims(exp=datetime.now(timezone.utc) - timedelta(minutes=1)),
         make_claims(aud="different-api"),
+        make_claims(iat=datetime.now(timezone.utc) + timedelta(minutes=1)),
         make_claims(azp="https://attacker.example.test"),
         make_claims(azp=None),
         make_claims(sub=""),
@@ -142,7 +156,10 @@ def test_oidc_client_id_azp_is_accepted():
         {key: value for key, value in make_claims().items() if key != "aud"},
     ],
 )
-def test_invalid_or_incomplete_claims_are_rejected(claims: dict[str, Any]):
+def test_invalid_or_incomplete_claims_are_rejected(
+    claims: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+):
     client, _ = make_test_client()
 
     response = client.get(
@@ -152,6 +169,8 @@ def test_invalid_or_incomplete_claims_are_rejected(claims: dict[str, Any]):
 
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
+    assert "rejected" in caplog.text
+    assert encode_token(claims) not in caplog.text
 
 
 def test_invalid_signature_is_rejected():

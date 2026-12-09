@@ -180,6 +180,35 @@ def test_saved_analysis_is_reused_in_later_run(repository):
         assert session.get(ProcessingRunRecord, second_run_id).emails_succeeded == 1
 
 
+def test_list_saved_analyses_filters_by_mailbox_and_received_day(repository):
+    repo, _ = repository
+    email = make_email()
+
+    for mailbox_key in ("mailbox-a", "mailbox-b"):
+        run_id, records = repo.start_run(mailbox_key, [email])
+        record = records[email.id]
+        attempt_id = repo.mark_processing(run_id, record.id)
+        assert attempt_id is not None
+        repo.mark_processed(run_id, record.id, attempt_id, make_analysis(email.id))
+        repo.finish_run(run_id)
+
+    saved = repo.list_saved_analyses("mailbox-a", date(2026, 10, 20))
+    wrong_day = repo.list_saved_analyses("mailbox-a", date(2026, 10, 21))
+    other_mailbox = repo.list_saved_analyses("mailbox-c", date(2026, 10, 20))
+
+    assert len(saved) == 1
+    assert saved[0]["email"] == {
+        "email_id": email.id,
+        "sender": email.sender,
+        "subject": email.subject,
+        "received_at": email.received_at.isoformat(),
+    }
+    assert saved[0]["analysis"]["summary"] == "A saved summary."
+    assert saved[0]["analysis"]["action_items"][0]["task"] == "Review the request"
+    assert wrong_day == []
+    assert other_mailbox == []
+
+
 def test_legacy_rows_without_structured_dates_load_as_unresolved(repository):
     repo, factory = repository
     email = make_email()
