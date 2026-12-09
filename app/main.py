@@ -461,10 +461,17 @@ async def daily_report_event_stream(
                     "report": event.report.model_dump(mode="json"),
                 })
     except Exception as exc:
-        logger.error(
-            "Daily report stream failed; error_type=%s.",
-            email_report.error_type_summary(exc),
-        )
+        if isinstance(exc, email_report.ReportWorkflowError):
+            logger.error(
+                "Daily report stream failed; stage=%s error_type=%s.",
+                exc.stage,
+                email_report.error_type_summary(exc.__cause__ or exc),
+            )
+        else:
+            logger.error(
+                "Daily report stream failed; error_type=%s.",
+                email_report.error_type_summary(exc),
+            )
         yield format_sse({
             "type": "error",
             "message": "Daily report could not be generated. Check the server logs.",

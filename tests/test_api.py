@@ -1008,6 +1008,28 @@ def test_stream_does_not_convert_unexpected_exception_to_partial_result(
     assert "unexpected programming failure" not in caplog.text
 
 
+def test_stream_logs_workflow_stage_and_underlying_error_type(
+    monkeypatch,
+    caplog,
+):
+    def fail_loading_emails(*, selected_date=None, **kwargs):
+        raise email_report.EmailLoadError("private Gmail failure details")
+
+    monkeypatch.setattr(email_report, "load_emails", fail_loading_emails)
+
+    response = client.get("/daily-report/stream")
+    events = parse_sse_events(response.text)
+
+    assert events[-1] == {
+        "type": "error",
+        "message": "Daily report could not be generated. Check the server logs.",
+    }
+    assert "Daily report stream failed; stage=loading emails" in caplog.text
+    assert "error_type=EmailLoadError" in caplog.text
+    assert "private Gmail failure details" not in response.text
+    assert "private Gmail failure details" not in caplog.text
+
+
 def test_stream_passes_selected_date_to_loader(monkeypatch):
     selected_dates = []
 
