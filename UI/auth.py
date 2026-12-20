@@ -1,12 +1,22 @@
 """Streamlit OIDC session helpers for authenticated API requests."""
 
+<<<<<<< HEAD
 from collections.abc import Iterable, Mapping
+=======
+from collections.abc import Callable, Iterable, Mapping
+from datetime import date
+import json
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 import time
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlparse
 
 import requests
 
+<<<<<<< HEAD
+=======
+from app.services.sse_protocol import validate_sse_event
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 from app.settings import AuthSettings
 
 
@@ -18,6 +28,13 @@ class StreamlitSessionExpired(StreamlitAuthError):
     """Raised when the current OIDC identity token has expired."""
 
 
+<<<<<<< HEAD
+=======
+class ReportStreamError(RuntimeError):
+    """Raised when the report stream fails or ends before completion."""
+
+
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 _STREAMLIT_AUTH_SETTING_FIELDS = {
     "APP_ENV": "app_env",
     "AUTH_MODE": "auth_mode",
@@ -169,6 +186,58 @@ def report_api_headers(
     return headers
 
 
+<<<<<<< HEAD
+=======
+def trigger_daily_report(
+    api_base_url: str,
+    id_token: str | None,
+    report_date: date,
+    *,
+    on_event: Callable[[dict], None] | None = None,
+) -> dict[str, int | str]:
+    """Fetch and analyze Gmail for one date, consuming the report SSE stream."""
+    completed_event = None
+    with requests.get(
+        f"{api_base_url.rstrip('/')}/daily-report/stream",
+        params={"date": report_date.isoformat()},
+        headers=report_api_headers(id_token),
+        timeout=(10, 30),
+        stream=True,
+    ) as response:
+        response.raise_for_status()
+        for raw_line in response.iter_lines(decode_unicode=True):
+            if isinstance(raw_line, bytes):
+                line = raw_line.decode("utf-8")
+            else:
+                line = raw_line
+            if not line or line.startswith(":") or not line.startswith("data:"):
+                continue
+
+            try:
+                event = validate_sse_event(json.loads(line[5:].strip()))
+            except json.JSONDecodeError as exc:
+                raise ReportStreamError(
+                    "The report stream returned invalid event data."
+                ) from exc
+
+            if on_event is not None:
+                on_event(event)
+            if event["type"] == "error":
+                raise ReportStreamError(event["message"])
+            if event["type"] == "completed":
+                completed_event = event
+
+    if completed_event is None:
+        raise ReportStreamError("The report stream ended before completion.")
+
+    return {
+        "status": completed_event["status"],
+        "successful": completed_event["successful"],
+        "failed": completed_event["failed"],
+    }
+
+
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 def fetch_gmail_authorization_status(
     api_base_url: str,
     id_token: str,
@@ -319,6 +388,11 @@ def clear_report_state(session_state: ReportSessionState) -> None:
                 "daily_report",
                 "report_error",
                 "processing_inbox_results",
+<<<<<<< HEAD
+=======
+                "report_refresh_result",
+                "run_gmail_refresh",
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
             }
             or isinstance(key, str) and key.startswith("task_done_")
         ):

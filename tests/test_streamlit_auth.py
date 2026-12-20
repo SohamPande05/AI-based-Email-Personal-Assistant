@@ -2,7 +2,12 @@
 
 from collections import UserDict
 from collections.abc import Mapping
+<<<<<<< HEAD
 from datetime import datetime, timedelta, timezone
+=======
+from datetime import date, datetime, timedelta, timezone
+import json
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 from types import SimpleNamespace
 from typing import Any
 
@@ -25,6 +30,11 @@ from UI.auth import (
     get_oidc_profile,
     load_streamlit_auth_settings,
     report_api_headers,
+<<<<<<< HEAD
+=======
+    ReportStreamError,
+    trigger_daily_report,
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
     validate_oidc_auth_configuration,
     validate_streamlit_deployment_security,
 )
@@ -259,6 +269,142 @@ def test_gmail_status_request_uses_bearer_token_and_validates_response(
     }
 
 
+<<<<<<< HEAD
+=======
+def test_trigger_daily_report_uses_authenticated_sse_and_reports_completion(
+    monkeypatch,
+):
+    observed = {}
+    events = [
+        {
+            "type": "started",
+            "total": 1,
+            "message": "Loaded 1 emails.",
+        },
+        {
+            "type": "progress",
+            "current": 1,
+            "total": 1,
+            "subject": "Project update",
+            "message": "Analyzing email 1 of 1.",
+        },
+        {
+            "type": "completed",
+            "status": "success",
+            "successful": 1,
+            "failed": 0,
+            "report": {
+                "total_emails": 1,
+                "important_updates": [],
+                "action_items": [],
+                "deadlines": [],
+                "events": [],
+                "priority_emails": [],
+            },
+        },
+    ]
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def raise_for_status(self):
+            pass
+
+        def iter_lines(self, *, decode_unicode):
+            assert decode_unicode is True
+            return iter(
+                [
+                    f"data: {json.dumps(event)}"
+                    for event in events
+                ]
+            )
+
+    def fake_get(url, **kwargs):
+        observed.update(url=url, **kwargs)
+        return Response()
+
+    monkeypatch.setattr("UI.auth.requests.get", fake_get)
+    received_events = []
+
+    result = trigger_daily_report(
+        "https://api.example.test/",
+        "signed-id-token",
+        date(2026, 12, 20),
+        on_event=received_events.append,
+    )
+
+    assert result == {"status": "success", "successful": 1, "failed": 0}
+    assert [event["type"] for event in received_events] == [
+        "started",
+        "progress",
+        "completed",
+    ]
+    assert observed == {
+        "url": "https://api.example.test/daily-report/stream",
+        "params": {"date": "2026-12-20"},
+        "headers": {
+            "Accept": "text/event-stream",
+            "Authorization": "Bearer signed-id-token",
+        },
+        "timeout": (10, 30),
+        "stream": True,
+    }
+
+
+def test_trigger_daily_report_rejects_stream_error_and_incomplete_stream(
+    monkeypatch,
+):
+    class Response:
+        def __init__(self, events):
+            self.events = events
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def raise_for_status(self):
+            pass
+
+        def iter_lines(self, *, decode_unicode):
+            return iter(
+                f"data: {json.dumps(event)}"
+                for event in self.events
+            )
+
+    monkeypatch.setattr(
+        "UI.auth.requests.get",
+        lambda *args, **kwargs: Response([
+            {"type": "error", "message": "Report failed."},
+        ]),
+    )
+    with pytest.raises(ReportStreamError, match="Report failed"):
+        trigger_daily_report(
+            "https://api.example.test",
+            "signed-id-token",
+            date(2026, 12, 20),
+        )
+
+    monkeypatch.setattr(
+        "UI.auth.requests.get",
+        lambda *args, **kwargs: Response([
+            {"type": "started", "total": 0, "message": "Loaded 0 emails."},
+        ]),
+    )
+    with pytest.raises(ReportStreamError, match="ended before completion"):
+        trigger_daily_report(
+            "https://api.example.test",
+            "signed-id-token",
+            date(2026, 12, 20),
+        )
+
+
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 def test_account_portal_link_uses_fixed_validated_return_url():
     assert build_account_portal_url(
         "https://accounts.example.test/user",
@@ -435,6 +581,11 @@ def test_sign_out_clears_user_specific_report_state():
         "daily_report": {"emails": ["private report"]},
         "report_error": "old error",
         "processing_inbox_results": ["old results"],
+<<<<<<< HEAD
+=======
+        "report_refresh_result": {"status": "success"},
+        "run_gmail_refresh": True,
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
         "task_done_0": True,
         "dark_mode": True,
         "selected_date": "2026-11-07",

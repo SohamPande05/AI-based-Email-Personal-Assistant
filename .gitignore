@@ -5,6 +5,10 @@ __pycache__/
 
 # Virtual environments
 .venv/
+<<<<<<< HEAD
+=======
+.venv312/
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 venv/
 env/
 ENV/

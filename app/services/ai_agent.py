@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 """Configures the MAF agent with Ollama to analyze emails and extract structured insights."""
+=======
+"""Configures the MAF agent with NVIDIA NIM to analyze emails and extract structured insights."""
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 
 import asyncio
 import json
@@ -6,7 +10,11 @@ import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+<<<<<<< HEAD
 from typing import Any, Protocol, cast
+=======
+from typing import Any, cast
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 
 from agent_framework import Agent
 from agent_framework.exceptions import (
@@ -17,16 +25,25 @@ from agent_framework.exceptions import (
     ChatClientInvalidResponseException,
     ChatClientContentFilterException,
 )
+<<<<<<< HEAD
 from agent_framework.ollama import OllamaChatClient
 from agent_framework.openai import OpenAIChatCompletionClient
 from openai import AsyncOpenAI
 from ollama import AsyncClient as OllamaAsyncClient
+=======
+from agent_framework.openai import OpenAIChatCompletionClient
+from openai import AsyncOpenAI
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 from pydantic import ValidationError
 
 from app.models.analysis import ActionItem, EmailAnalysis, EmailAnalysisFields
 from app.models.email import Email
 from app.services.date_resolution import resolve_date_reference
+<<<<<<< HEAD
 from app.settings import AIProviderSettings, NvidiaNimSettings, OllamaSettings
+=======
+from app.settings import NvidiaNimSettings
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 
 
 logger = logging.getLogger(__name__)
@@ -43,13 +60,19 @@ class EmailAnalysisRuntime:
 
     def __init__(
         self,
+<<<<<<< HEAD
         client: OllamaAsyncClient | AsyncOpenAI,
         settings: OllamaSettings | NvidiaNimSettings,
+=======
+        client: AsyncOpenAI,
+        settings: NvidiaNimSettings,
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
     ) -> None:
         self._client = client
         self._settings = settings
 
     def create_agent(self) -> Agent[Any]:
+<<<<<<< HEAD
         if isinstance(self._settings, NvidiaNimSettings):
             connector = OpenAIChatCompletionClient(
                 model=self._settings.model,
@@ -62,6 +85,13 @@ class EmailAnalysisRuntime:
                 model=self._settings.model,
                 client=cast(OllamaAsyncClient, self._client),
             )
+=======
+        connector = OpenAIChatCompletionClient(
+            model=self._settings.model,
+            base_url=str(self._settings.base_url),
+            async_client=self._client,
+        )
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
         return create_email_agent(connector)
 
 
@@ -74,6 +104,7 @@ async def _wait_before_analysis_retry(attempt: int) -> None:
     await asyncio.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
 
 
+<<<<<<< HEAD
 class _ClosableHttpxClient(Protocol):
     async def aclose(self) -> None: ...
 
@@ -120,6 +151,29 @@ async def open_email_analysis_runtime(
 
 def create_email_agent(
     client: OllamaChatClient | OpenAIChatCompletionClient,
+=======
+@asynccontextmanager
+async def open_email_analysis_runtime(
+    settings: NvidiaNimSettings | None = None,
+) -> AsyncGenerator[EmailAnalysisRuntime, None]:
+    """Create one reusable connector client and close its HTTP resources on exit."""
+    if settings is None:
+        settings = NvidiaNimSettings()
+
+    nim_client = AsyncOpenAI(
+        api_key=settings.required_api_key.get_secret_value(),
+        base_url=str(settings.base_url),
+        timeout=settings.timeout,
+    )
+    try:
+        yield EmailAnalysisRuntime(nim_client, settings)
+    finally:
+        await nim_client.close()
+
+
+def create_email_agent(
+    client: OpenAIChatCompletionClient,
+>>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 ) -> Agent[Any]:
     return Agent(
         client=cast(Any, client),
