@@ -16,16 +16,12 @@ from app.models.analysis import EmailAnalysis, EmailAnalysisFields
 from app.models.email import Email
 from app.services import ai_agent
 from app.services.ai_agent import EmailAnalysisError
-<<<<<<< HEAD
 from app.settings import NvidiaNimSettings, OllamaSettings
 
 
 @pytest.fixture(autouse=True)
 def stub_ollama_connector(monkeypatch):
     monkeypatch.setattr(ai_agent, "OllamaChatClient", lambda **kwargs: kwargs)
-=======
-from app.settings import NvidiaNimSettings
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 
 
 def make_email() -> Email:
@@ -50,15 +46,11 @@ def make_analysis_fields() -> EmailAnalysisFields:
 def make_runtime(client=None) -> ai_agent.EmailAnalysisRuntime:
     return ai_agent.EmailAnalysisRuntime(
         client or object(),
-<<<<<<< HEAD
-        OllamaSettings(_env_file=None),
-=======
         NvidiaNimSettings(
             api_key="test-api-key",
             model="nvidia/nemotron-3.5-lightning-30b-a3b",
             _env_file=None,
         ),
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
     )
 
 
@@ -104,7 +96,6 @@ def test_email_agent_prompt_uses_non_duplicative_submission_example(monkeypatch)
     ]
 
 
-<<<<<<< HEAD
 def test_open_email_analysis_runtime_closes_its_client_and_reuses_it(monkeypatch):
     lifecycle = []
     ollama_clients = []
@@ -166,19 +157,13 @@ def test_open_email_analysis_runtime_closes_its_client_and_reuses_it(monkeypatch
         }
 
 
-=======
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 def test_open_email_analysis_runtime_configures_nvidia_nim_client(monkeypatch):
     lifecycle = []
     connectors = []
     openai_clients = []
     settings = NvidiaNimSettings(
         api_key="test-api-key",
-<<<<<<< HEAD
-        model="moonshotai/kimi-k3.1-pro",
-=======
         model="nvidia/nemotron-3.5-lightning-30b-a3b",
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
         base_url="https://integrate.api.nvidia.com/v1",
         timeout=30,
         _env_file=None,
@@ -226,27 +211,17 @@ def test_open_email_analysis_runtime_configures_nvidia_nim_client(monkeypatch):
     assert len(connectors) == 2
     for _, options in connectors:
         assert options == {
-<<<<<<< HEAD
-            "model": "moonshotai/kimi-k3.1-pro",
-=======
             "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
             "base_url": "https://integrate.api.nvidia.com/v1",
             "async_client": openai_clients[0],
         }
 
 
-<<<<<<< HEAD
 def test_open_email_analysis_runtime_selects_nvidia_from_environment(monkeypatch):
     lifecycle = []
     monkeypatch.setenv("AI_PROVIDER", "nvidia")
     monkeypatch.setenv("NVIDIA_API_KEY", "test-api-key")
-=======
-def test_open_email_analysis_runtime_uses_nvidia_from_environment(monkeypatch):
-    lifecycle = []
-    monkeypatch.setenv("NVIDIA_API_KEY", "test-api-key")
     monkeypatch.setenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 
     class FakeOpenAIClient:
         def __init__(self, **kwargs):
@@ -302,22 +277,14 @@ def test_analyze_email_can_share_runtime_across_concurrent_calls(monkeypatch):
             return SimpleNamespace(value=expected)
 
     def make_connector(**kwargs):
-<<<<<<< HEAD
-        transport_clients.append(kwargs["client"])
-=======
         transport_clients.append(kwargs["async_client"])
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
         return object()
 
     def make_agent(connector):
         supplied_connectors.append(connector)
         return FakeAgent()
 
-<<<<<<< HEAD
-    monkeypatch.setattr(ai_agent, "OllamaChatClient", make_connector)
-=======
     monkeypatch.setattr(ai_agent, "OpenAIChatCompletionClient", make_connector)
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
     monkeypatch.setattr(ai_agent, "create_email_agent", make_agent)
     runtime = make_runtime(shared_connector)
 
@@ -468,11 +435,7 @@ def test_analyze_email_keeps_embedded_instructions_in_untrusted_email_data(monke
 
 
 def test_analyze_email_wraps_agent_framework_failure(monkeypatch):
-<<<<<<< HEAD
-    failure = ChatClientException("Ollama is unavailable")
-=======
     failure = ChatClientException("NVIDIA NIM is unavailable")
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 
     class FakeAgent:
         async def run(self, prompt, *, options):
@@ -606,11 +569,7 @@ def test_analyze_email_retries_framework_failures_with_limit(monkeypatch):
             assert options["response_format"] is EmailAnalysisFields
             attempts += 1
             if attempts < ai_agent.MAX_ANALYSIS_ATTEMPTS:
-<<<<<<< HEAD
-                raise ChatClientException("Ollama is temporarily unavailable")
-=======
                 raise ChatClientException("NVIDIA NIM is temporarily unavailable")
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
             return SimpleNamespace(value=expected)
 
     monkeypatch.setattr(ai_agent, "create_email_agent", lambda client: FakeAgent())
@@ -641,11 +600,7 @@ def test_analyze_email_fails_after_retry_limit(monkeypatch, caplog):
             assert prompt
             assert options["response_format"] is EmailAnalysisFields
             attempts += 1
-<<<<<<< HEAD
-            raise ChatClientException("Ollama is unavailable")
-=======
             raise ChatClientException("NVIDIA NIM is unavailable")
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 
     monkeypatch.setattr(ai_agent, "create_email_agent", lambda client: FakeAgent())
     monkeypatch.setattr(ai_agent.asyncio, "sleep", record_sleep)
@@ -673,11 +628,7 @@ def test_analyze_email_does_not_retry_authentication_failure(monkeypatch):
             assert prompt
             assert options["response_format"] is EmailAnalysisFields
             attempts += 1
-<<<<<<< HEAD
-            raise ChatClientInvalidAuthException("invalid Ollama credentials")
-=======
             raise ChatClientInvalidAuthException("invalid NVIDIA NIM credentials")
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 
     monkeypatch.setattr(ai_agent, "create_email_agent", lambda client: FakeAgent())
 

@@ -12,7 +12,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-<<<<<<< HEAD
 class OllamaSettings(BaseSettings):
     """Ollama connection settings used by the email analysis service."""
 
@@ -28,10 +27,6 @@ class OllamaSettings(BaseSettings):
     model: str = Field(default="llama3.1:8b", min_length=1, pattern=r"^\S+$")
     host: AnyHttpUrl = AnyHttpUrl("http://localhost:11434")
     timeout: float = Field(default=120.0, gt=0, allow_inf_nan=False)
-
-
-=======
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 class NvidiaNimSettings(BaseSettings):
     """NVIDIA NIM connection settings used by the email analysis service."""
 
@@ -46,11 +41,7 @@ class NvidiaNimSettings(BaseSettings):
 
     api_key: SecretStr | None = None
     model: str = Field(
-<<<<<<< HEAD
-        default="moonshotai/kimi-k3.1-pro",
-=======
         default="nvidia/nemotron-3.5-lightning-30b-a3b",
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
         min_length=1,
         pattern=r"^\S+$",
     )
@@ -82,7 +73,6 @@ class NvidiaNimSettings(BaseSettings):
         return self.api_key
 
 
-<<<<<<< HEAD
 class AIProviderSettings(BaseSettings):
     """Select the configured email-analysis provider."""
 
@@ -96,10 +86,6 @@ class AIProviderSettings(BaseSettings):
     )
 
     provider: Literal["ollama", "nvidia"] = "ollama"
-
-
-=======
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 class AuthSettings(BaseSettings):
     """Authentication mode and Clerk token-verification configuration."""
 

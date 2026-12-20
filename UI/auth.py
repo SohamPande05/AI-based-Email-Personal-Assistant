@@ -1,22 +1,15 @@
 """Streamlit OIDC session helpers for authenticated API requests."""
 
-<<<<<<< HEAD
-from collections.abc import Iterable, Mapping
-=======
 from collections.abc import Callable, Iterable, Mapping
 from datetime import date
 import json
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 import time
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlparse
 
 import requests
 
-<<<<<<< HEAD
-=======
 from app.services.sse_protocol import validate_sse_event
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 from app.settings import AuthSettings
 
 
@@ -28,13 +21,10 @@ class StreamlitSessionExpired(StreamlitAuthError):
     """Raised when the current OIDC identity token has expired."""
 
 
-<<<<<<< HEAD
-=======
 class ReportStreamError(RuntimeError):
     """Raised when the report stream fails or ends before completion."""
 
 
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 _STREAMLIT_AUTH_SETTING_FIELDS = {
     "APP_ENV": "app_env",
     "AUTH_MODE": "auth_mode",
@@ -186,8 +176,6 @@ def report_api_headers(
     return headers
 
 
-<<<<<<< HEAD
-=======
 def trigger_daily_report(
     api_base_url: str,
     id_token: str | None,
@@ -237,7 +225,6 @@ def trigger_daily_report(
     }
 
 
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 def fetch_gmail_authorization_status(
     api_base_url: str,
     id_token: str,
@@ -388,11 +375,8 @@ def clear_report_state(session_state: ReportSessionState) -> None:
                 "daily_report",
                 "report_error",
                 "processing_inbox_results",
-<<<<<<< HEAD
-=======
                 "report_refresh_result",
                 "run_gmail_refresh",
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
             }
             or isinstance(key, str) and key.startswith("task_done_")
         ):

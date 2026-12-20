@@ -2,12 +2,8 @@
 
 from collections import UserDict
 from collections.abc import Mapping
-<<<<<<< HEAD
-from datetime import datetime, timedelta, timezone
-=======
 from datetime import date, datetime, timedelta, timezone
 import json
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 from types import SimpleNamespace
 from typing import Any
 
@@ -30,11 +26,8 @@ from UI.auth import (
     get_oidc_profile,
     load_streamlit_auth_settings,
     report_api_headers,
-<<<<<<< HEAD
-=======
     ReportStreamError,
     trigger_daily_report,
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
     validate_oidc_auth_configuration,
     validate_streamlit_deployment_security,
 )
@@ -269,8 +262,6 @@ def test_gmail_status_request_uses_bearer_token_and_validates_response(
     }
 
 
-<<<<<<< HEAD
-=======
 def test_trigger_daily_report_uses_authenticated_sse_and_reports_completion(
     monkeypatch,
 ):
@@ -404,7 +395,6 @@ def test_trigger_daily_report_rejects_stream_error_and_incomplete_stream(
         )
 
 
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
 def test_account_portal_link_uses_fixed_validated_return_url():
     assert build_account_portal_url(
         "https://accounts.example.test/user",
@@ -581,11 +571,8 @@ def test_sign_out_clears_user_specific_report_state():
         "daily_report": {"emails": ["private report"]},
         "report_error": "old error",
         "processing_inbox_results": ["old results"],
-<<<<<<< HEAD
-=======
         "report_refresh_result": {"status": "success"},
         "run_gmail_refresh": True,
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
         "task_done_0": True,
         "dark_mode": True,
         "selected_date": "2026-11-07",

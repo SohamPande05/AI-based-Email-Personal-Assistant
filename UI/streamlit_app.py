@@ -25,10 +25,7 @@ from UI.auth import (
     get_oidc_profile,
     load_streamlit_auth_settings,
     report_api_headers,
-<<<<<<< HEAD
-=======
     trigger_daily_report,
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
     validate_oidc_auth_configuration,
     validate_streamlit_deployment_security,
 )
@@ -823,19 +820,12 @@ with header_right:
         f"Report view · {datetime.now(timezone.utc).strftime('%d %b %Y')} UTC"
     )
     if st.button("↻ Refresh", use_container_width=True):
-<<<<<<< HEAD
-        # Clear the cached report and task state to trigger a fresh backend request.
-        st.session_state.pop("daily_report", None)
-        st.session_state.pop("report_error", None)
-        st.session_state.pop("processing_inbox_results", None)
-=======
         # Fetch Gmail on explicit refresh, then reload the saved analyses.
         st.session_state.run_gmail_refresh = True
         st.session_state.pop("daily_report", None)
         st.session_state.pop("report_error", None)
         st.session_state.pop("processing_inbox_results", None)
         st.session_state.pop("report_refresh_result", None)
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
         for key in list(st.session_state.keys()):
             if isinstance(key, str) and key.startswith("task_done_"):
                 del st.session_state[key]
@@ -882,13 +872,6 @@ else:
 # Generate or reuse report
 # =========================================================
 if st.session_state.report_in_progress:
-<<<<<<< HEAD
-    try:
-        with st.spinner("Loading saved email analyses…"):
-            st.session_state.daily_report = get_daily_report(
-                id_token=api_id_token,
-            )
-=======
     run_gmail_refresh = st.session_state.pop("run_gmail_refresh", False)
 
     def update_report_status(status, event: dict) -> None:
@@ -944,7 +927,6 @@ if st.session_state.report_in_progress:
                     label="Gmail refresh complete.",
                     state="complete",
                 )
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
     except requests.exceptions.ConnectionError:
         st.session_state.report_error = "Unable to connect to FastAPI. Make sure the backend is running at http://127.0.0.1:8000."
     except requests.exceptions.Timeout:
@@ -959,13 +941,6 @@ if st.session_state.report_in_progress:
             st.info("Your sign-in expired or is no longer valid. Sign in again.")
             st.logout()
             st.stop()
-<<<<<<< HEAD
-        st.session_state.report_error = f"The backend returned an HTTP error: {exc}"
-    except requests.exceptions.RequestException as exc:
-        st.session_state.report_error = f"Could not connect to the backend: {exc}"
-    except (ValueError, TypeError, AttributeError, RuntimeError) as exc:
-        st.session_state.report_error = f"Could not load saved analyses: {exc}"
-=======
         if (
             run_gmail_refresh
             and exc.response is not None
@@ -985,7 +960,6 @@ if st.session_state.report_in_progress:
             if run_gmail_refresh
             else f"Could not load saved analyses: {exc}"
         )
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
     finally:
         st.session_state.report_in_progress = False
         st.rerun()
@@ -994,12 +968,6 @@ if "report_error" in st.session_state:
     st.error(st.session_state.report_error)
     st.info("Resolve the issue, then use **Refresh** to try again.")
 elif "daily_report" in st.session_state:
-<<<<<<< HEAD
-    st.markdown('<div id="processing-inbox"></div>', unsafe_allow_html=True)
-    with st.expander("Analyzed emails", expanded=False):
-        st.markdown(
-            "Saved analyses for emails received today (UTC). Refresh to check for updates."
-=======
     refresh_result = st.session_state.get("report_refresh_result")
     if isinstance(refresh_result, dict) and refresh_result.get("failed", 0):
         st.warning(
@@ -1010,7 +978,6 @@ elif "daily_report" in st.session_state:
     with st.expander("Analyzed emails", expanded=False):
         st.markdown(
             "Saved analyses for emails received today (UTC). Refresh to fetch Gmail and analyze new or retryable emails."
->>>>>>> ccb7e3c (feat: use NVIDIA NIM and analyze Gmail on refresh)
         )
         for result in st.session_state.get("processing_inbox_results", []):
             if result["type"] == "email_error":
