@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#fafafa">
+    <meta
+      name="description"
+      content="A thoughtful daily briefing for the emails that need your attention."
+    >
+    <title>Daily briefing · Email Personal Assistant</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="preconnect" href="https://api.fontshare.com">
+    <link
+      href="https://api.fontshare.com/v2/css?f[]=general-sans@500,600,700&display=swap"
+      rel="stylesheet"
+    >
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    >
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="#daily-report" aria-label="Email Personal Assistant home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M4.5 6.75h15v10.5h-15z" />
+              <path d="m5 7.25 7 5.5 7-5.5" />
+            </svg>
+          </span>
+          <span class="brand-name">Email Personal Assistant</span>
+        </a>
+
+        <button
+          class="mobile-menu-button"
+          id="mobile-menu-button"
+          type="button"
+          aria-label="Open navigation"
+          aria-expanded="false"
+          aria-controls="primary-navigation"
+        >
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" />
+          </svg>
+        </button>
+
+        <nav class="primary-navigation" id="primary-navigation" aria-label="Main navigation" hidden>
+          <a class="nav-link is-active" href="#daily-report" aria-current="page">Daily report</a>
+          <a class="nav-link" href="#history">History</a>
+        </nav>
+
+        <div class="topbar-meta" id="account-controls" hidden>
+          <div class="clerk-user-button" id="clerk-user-button"></div>
+        </div>
+      </div>
+    </header>
+
+    <div class="app-loading" id="app-loading" role="status">Preparing your workspace…</div>
+
+    <section class="auth-gate" id="auth-gate" aria-labelledby="auth-title" hidden>
+      <div class="auth-panel">
+        <p class="eyebrow">YOUR WORKDAY, AT A GLANCE</p>
+        <h1 id="auth-title">Make space for the work that matters.</h1>
+        <p class="page-description">
+          Sign in to review your messages, follow-ups, deadlines, and upcoming events in one focused daily report.
+        </p>
+        <div class="auth-error" id="auth-error" role="alert" hidden></div>
+        <div class="clerk-sign-in" id="clerk-sign-in"></div>
+        <button class="button button-secondary auth-retry" id="auth-retry" type="button" hidden>
+          Try again
+        </button>
+      </div>
+    </section>
+
+    <main class="page-container" id="main-content" hidden>
+      <section class="page-view" id="daily-report" aria-labelledby="page-title">
+        <div class="page-heading">
+          <div class="page-heading-copy">
+            <p class="eyebrow">YOUR WORKDAY, AT A GLANCE</p>
+            <h1 id="page-title">Daily briefing</h1>
+            <p class="page-description">
+              A focused view of what matters, what needs action, and what is coming up.
+            </p>
+          </div>
+          <div class="page-heading-actions">
+            <p class="report-date-label">Report date</p>
+            <time class="report-date" id="report-date" datetime="">Loading date…</time>
+            <button
+              class="button button-primary"
+              id="refresh-button"
+              type="button"
+            >
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M20 11a8 8 0 0 0-14.4-4.8L4 8" />
+                <path d="M4 4v4h4M4 13a8 8 0 0 0 14.4 4.8L20 16" />
+                <path d="M20 20v-4h-4" />
+              </svg>
+              <span id="refresh-label">Refresh inbox</span>
+            </button>
+          </div>
+        </div>
+
+        <section
+          class="content-card gmail-settings"
+          id="gmail-settings"
+          aria-labelledby="gmail-settings-title"
+          hidden
+        >
+          <div class="card-heading">
+            <div>
+              <p class="card-overline">CONNECTED ACCOUNT</p>
+              <h2 id="gmail-settings-title">Gmail</h2>
+            </div>
+            <span class="gmail-status-chip" id="gmail-status-chip">Checking connection…</span>
+          </div>
+          <div class="gmail-settings-body">
+            <p class="gmail-status-message" id="gmail-status-message">
+              Checking your Google connection.
+            </p>
+            <div class="gmail-actions">
+              <a class="button button-primary" id="gmail-connect-link" href="#" hidden>
+                Connect Google
+              </a>
+              <button
+                class="button button-destructive"
+                id="gmail-disconnect-button"
+                type="button"
+                hidden
+              >
+                Disconnect Gmail
+              </button>
+              <button
+                class="button button-ghost"
+                id="gmail-refresh-status-button"
+                type="button"
+              >
+                Refresh status
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <div class="report-notice" id="report-notice" role="status" aria-live="polite" hidden></div>
+        <section
+          class="refresh-progress"
+          id="refresh-progress"
+          aria-labelledby="refresh-progress-title"
+          aria-live="polite"
+          hidden
+        >
+          <div class="refresh-progress-heading">
+            <div>
+              <p class="card-overline">GMAIL REFRESH</p>
+              <h2 id="refresh-progress-title">Preparing your report</h2>
+            </div>
+            <span class="section-context" id="refresh-progress-count"></span>
+          </div>
+          <progress class="progress-bar" id="refresh-progress-bar" max="1" value="0"></progress>
+          <p class="refresh-progress-current" id="refresh-progress-current"></p>
+          <ul class="refresh-progress-list" id="refresh-progress-list"></ul>
+        </section>
+
+        <section class="section-block" aria-labelledby="overview-title">
+          <div class="section-heading">
+            <div>
+              <h2 id="overview-title">Overview</h2>
+              <p>Your inbox at a glance</p>
+            </div>
+            <span class="section-context">Today · UTC</span>
+          </div>
+          <div class="metric-grid">
+            <article class="metric-card">
+              <span class="metric-label">Emails analyzed</span>
+              <strong class="metric-value" id="metric-emails">—</strong>
+              <span class="metric-note">Reviewed in this report</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Needs attention</span>
+              <strong class="metric-value" id="metric-priority">—</strong>
+              <span class="metric-note">Priority emails</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Open action items</span>
+              <strong class="metric-value" id="metric-actions">—</strong>
+              <span class="metric-note">Tasks to follow up</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Upcoming events</span>
+              <strong class="metric-value" id="metric-events">—</strong>
+              <span class="metric-note">Found in your email</span>
+            </article>
+          </div>
+        </section>
+
+        <details class="content-card all-priority-card">
+          <summary class="card-heading">
+            <div>
+              <p class="card-overline">ALL PRIORITY EMAILS</p>
+              <h2>Priority inbox</h2>
+            </div>
+            <span class="count-chip" id="count-all-priority">—</span>
+          </summary>
+          <div class="report-list" id="all-priority-list" aria-live="polite">
+            <div class="empty-state">
+              <p>Priority messages will be listed here.</p>
+            </div>
+          </div>
+        </details>
+
+        <div class="report-grid">
+          <section class="content-card" aria-labelledby="updates-title">
+            <div class="card-heading">
+              <div>
+                <p class="card-overline">THE IMPORTANT BITS</p>
+                <h2 id="updates-title">Important updates</h2>
+              </div>
+              <span class="count-chip" id="count-important">—</span>
+            </div>
+            <div class="report-list" id="important-updates-list" aria-live="polite">
+              <div class="empty-state">
+                <span class="empty-state-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none">
+                    <path d="M5 5.75h14v12.5H5z" />
+                    <path d="M8 9h8M8 12h8M8 15h5" />
+                  </svg>
+                </span>
+                <p>Your key updates will show up here.</p>
+                <span>Connect the report to see a concise summary of your inbox.</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="content-card" aria-labelledby="priority-title">
+            <div class="card-heading">
+              <div>
+                <p class="card-overline">START HERE</p>
+                <h2 id="priority-title">Needs your attention</h2>
+              </div>
+              <span class="count-chip" id="count-priority">—</span>
+            </div>
+            <div class="report-list" id="priority-list" aria-live="polite">
+              <div class="empty-state">
+                <span class="empty-state-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none">
+                    <path d="M12 4.5v8" />
+                    <path d="M12 16.5h.01" />
+                    <path d="M10.2 3.8 3.7 16.1a1.6 1.6 0 0 0 1.4 2.4h13.8a1.6 1.6 0 0 0 1.4-2.4L13.8 3.8a2 2 0 0 0-3.6 0Z" />
+                  </svg>
+                </span>
+                <p>Priority emails will appear here.</p>
+                <span>Important messages are grouped so you can get to them sooner.</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="content-card" aria-labelledby="actions-title">
+            <div class="card-heading">
+              <div>
+                <p class="card-overline">NEXT STEPS</p>
+                <h2 id="actions-title">Action items</h2>
+              </div>
+              <span class="count-chip" id="count-actions">—</span>
+            </div>
+            <div class="report-list" id="actions-list" aria-live="polite">
+              <div class="empty-state">
+                <span class="empty-state-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none">
+                    <circle cx="12" cy="12" r="8.25" />
+                    <path d="m8.5 12.25 2.25 2.25 4.75-5" />
+                  </svg>
+                </span>
+                <p>Your follow-ups will be collected here.</p>
+                <span>Action items from your messages, all in one place.</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="content-card" aria-labelledby="schedule-title">
+            <div class="card-heading">
+              <div>
+                <p class="card-overline">WHAT’S AHEAD</p>
+                <h2 id="schedule-title">Dates &amp; events</h2>
+              </div>
+              <span class="count-chip" id="count-dates">—</span>
+            </div>
+            <div class="report-list" id="dates-list" aria-live="polite">
+              <div class="empty-state">
+                <span class="empty-state-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none">
+                    <rect x="4.75" y="6.25" width="14.5" height="13" rx="1.5" />
+                    <path d="M8 4.5v3.5M16 4.5v3.5M5 10h14" />
+                    <path d="M8.5 13.5h2M13.5 13.5h2M8.5 16.5h2" />
+                  </svg>
+                </span>
+                <p>Deadlines and events will appear here.</p>
+                <span>Keep upcoming dates from getting lost in your inbox.</span>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <section class="content-card analyzed-card" aria-labelledby="analyzed-title">
+          <div class="card-heading">
+            <div>
+              <p class="card-overline">YOUR INBOX, REVIEWED</p>
+              <h2 id="analyzed-title">Analyzed emails</h2>
+            </div>
+            <span class="section-context">Saved analyses</span>
+          </div>
+          <div class="report-list analyzed-list" id="analyzed-emails-list" aria-live="polite">
+            <div class="analyzed-placeholder">
+              <p>Individual email summaries will be listed here once your report is loaded.</p>
+            </div>
+          </div>
+        </section>
+
+        <footer class="page-footer">
+          AI-generated insights can be imperfect. Verify important details in the original email.
+        </footer>
+      </section>
+
+      <section class="page-view history-view" id="history" aria-labelledby="history-title" hidden>
+        <div class="page-heading">
+          <div class="page-heading-copy">
+            <p class="eyebrow">YOUR PAST BRIEFINGS</p>
+            <h1 id="history-title">Report history</h1>
+            <p class="page-description">
+              Revisit saved email highlights from the latest seven UTC calendar days.
+            </p>
+          </div>
+        </div>
+        <div class="history-layout">
+          <section class="content-card history-list-card" aria-labelledby="history-list-title">
+            <div class="card-heading">
+              <div>
+                <p class="card-overline">SAVED REPORTS</p>
+                <h2 id="history-list-title">Last seven days</h2>
+              </div>
+            </div>
+            <div class="history-list" id="history-list" aria-live="polite">
+              <div class="empty-state"><p>Loading saved reports…</p></div>
+            </div>
+          </section>
+          <section
+            class="history-detail"
+            id="history-detail"
+            aria-live="polite"
+            aria-label="Selected saved report"
+          >
+            <div class="content-card history-placeholder">
+              <span class="empty-state-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none">
+                  <circle cx="12" cy="12" r="8.25" />
+                  <path d="M12 7.5v5l3.25 2" />
+                </svg>
+              </span>
+              <h2>Select a saved report</h2>
+              <p>Choose a date to review its saved email highlights.</p>
+            </div>
+          </section>
+        </div>
+        <footer class="page-footer">
+          AI-generated insights can be imperfect. Verify important details in the original email.
+        </footer>
+      </section>
+    </main>
+  </body>
+</html>

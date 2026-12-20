@@ -1,4 +1,4 @@
-"""Configures AI providers to analyze emails and extract structured insights."""
+"""Uses NVIDIA NIM to analyze emails and extract structured insights."""
 
 import asyncio
 import json
@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 from agent_framework import Agent
 from agent_framework.exceptions import (
@@ -17,16 +17,14 @@ from agent_framework.exceptions import (
     ChatClientInvalidResponseException,
     ChatClientContentFilterException,
 )
-from agent_framework.ollama import OllamaChatClient
 from agent_framework.openai import OpenAIChatCompletionClient
 from openai import AsyncOpenAI
-from ollama import AsyncClient as OllamaAsyncClient
 from pydantic import ValidationError
 
 from app.models.analysis import ActionItem, EmailAnalysis, EmailAnalysisFields
 from app.models.email import Email
 from app.services.date_resolution import resolve_date_reference
-from app.settings import AIProviderSettings, NvidiaNimSettings, OllamaSettings
+from app.settings import NvidiaNimSettings
 
 
 logger = logging.getLogger(__name__)
@@ -39,29 +37,22 @@ class EmailAnalysisError(RuntimeError):
 
 
 class EmailAnalysisRuntime:
-    """Owns a shared provider transport while creating isolated agents."""
+    """Owns a shared NIM transport while creating isolated agents."""
 
     def __init__(
         self,
-        client: OllamaAsyncClient | AsyncOpenAI,
-        settings: OllamaSettings | NvidiaNimSettings,
+        client: AsyncOpenAI,
+        settings: NvidiaNimSettings,
     ) -> None:
         self._client = client
         self._settings = settings
 
     def create_agent(self) -> Agent[Any]:
-        if isinstance(self._settings, NvidiaNimSettings):
-            connector = OpenAIChatCompletionClient(
-                model=self._settings.model,
-                base_url=str(self._settings.base_url),
-                async_client=cast(AsyncOpenAI, self._client),
-            )
-        else:
-            connector = OllamaChatClient(
-                host=str(self._settings.host),
-                model=self._settings.model,
-                client=cast(OllamaAsyncClient, self._client),
-            )
+        connector = OpenAIChatCompletionClient(
+            model=self._settings.model,
+            base_url=str(self._settings.base_url),
+            async_client=self._client,
+        )
         return create_email_agent(connector)
 
 
@@ -74,52 +65,27 @@ async def _wait_before_analysis_retry(attempt: int) -> None:
     await asyncio.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
 
 
-class _ClosableHttpxClient(Protocol):
-    async def aclose(self) -> None: ...
-
-
-class _OllamaClientWithHttpxTransport(Protocol):
-    _client: _ClosableHttpxClient
-
-
 @asynccontextmanager
 async def open_email_analysis_runtime(
-    settings: OllamaSettings | NvidiaNimSettings | None = None,
+    settings: NvidiaNimSettings | None = None,
 ) -> AsyncGenerator[EmailAnalysisRuntime, None]:
-    """Create one reusable connector client and close its HTTP resources on exit."""
+    """Create a reusable NVIDIA NIM client and close it on exit."""
     if settings is None:
-        provider = AIProviderSettings().provider
-        settings = NvidiaNimSettings() if provider == "nvidia" else OllamaSettings()
+        settings = NvidiaNimSettings()
 
-    if isinstance(settings, NvidiaNimSettings):
-        nim_client = AsyncOpenAI(
-            api_key=settings.required_api_key.get_secret_value(),
-            base_url=str(settings.base_url),
-            timeout=settings.timeout,
-        )
-        try:
-            yield EmailAnalysisRuntime(nim_client, settings)
-        finally:
-            await nim_client.close()
-        return
-
-    ollama_client = OllamaAsyncClient(
-        host=str(settings.host),
+    nim_client = AsyncOpenAI(
+        api_key=settings.required_api_key.get_secret_value(),
+        base_url=str(settings.base_url),
         timeout=settings.timeout,
     )
     try:
-        yield EmailAnalysisRuntime(ollama_client, settings)
+        yield EmailAnalysisRuntime(nim_client, settings)
     finally:
-        # Ollama 0.5.3 exposes no close method; close its owned HTTPX transport.
-        client_with_transport = cast(
-            _OllamaClientWithHttpxTransport,
-            ollama_client,
-        )
-        await client_with_transport._client.aclose()
+        await nim_client.close()
 
 
 def create_email_agent(
-    client: OllamaChatClient | OpenAIChatCompletionClient,
+    client: OpenAIChatCompletionClient,
 ) -> Agent[Any]:
     return Agent(
         client=cast(Any, client),

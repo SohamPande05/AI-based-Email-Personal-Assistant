@@ -12,21 +12,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-class OllamaSettings(BaseSettings):
-    """Ollama connection settings used by the email analysis service."""
-
-    model_config = SettingsConfigDict(
-        env_prefix="OLLAMA_",
-        env_file=PROJECT_ROOT / ".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-        frozen=True,
-        validate_default=True,
-    )
-
-    model: str = Field(default="llama3.1:8b", min_length=1, pattern=r"^\S+$")
-    host: AnyHttpUrl = AnyHttpUrl("http://localhost:11434")
-    timeout: float = Field(default=120.0, gt=0, allow_inf_nan=False)
 class NvidiaNimSettings(BaseSettings):
     """NVIDIA NIM connection settings used by the email analysis service."""
 
@@ -73,19 +58,6 @@ class NvidiaNimSettings(BaseSettings):
         return self.api_key
 
 
-class AIProviderSettings(BaseSettings):
-    """Select the configured email-analysis provider."""
-
-    model_config = SettingsConfigDict(
-        env_prefix="AI_",
-        env_file=PROJECT_ROOT / ".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-        frozen=True,
-        validate_default=True,
-    )
-
-    provider: Literal["ollama", "nvidia"] = "ollama"
 class AuthSettings(BaseSettings):
     """Authentication mode and Clerk token-verification configuration."""
 
@@ -105,6 +77,8 @@ class AuthSettings(BaseSettings):
     clerk_issuer: AnyHttpUrl | None = None
     clerk_jwks_url: AnyHttpUrl | None = None
     clerk_audience: str | None = Field(default=None, min_length=1)
+    clerk_publishable_key: str | None = Field(default=None, min_length=1)
+    clerk_jwt_template: str | None = Field(default=None, min_length=1)
     clerk_authorized_parties: list[AnyHttpUrl] = Field(default_factory=list)
     clerk_user_profile_url: AnyHttpUrl | None = None
     clerk_streamlit_return_url: AnyHttpUrl | None = None
@@ -175,7 +149,6 @@ class AuthSettings(BaseSettings):
                     ("CLERK_JWKS_URL", self.clerk_jwks_url),
                     ("CLERK_AUDIENCE", self.clerk_audience),
                     ("CLERK_USER_PROFILE_URL", self.clerk_user_profile_url),
-                    ("CLERK_STREAMLIT_RETURN_URL", self.clerk_streamlit_return_url),
                 )
                 if value is None
             ]

@@ -16,12 +16,7 @@ from app.models.analysis import EmailAnalysis, EmailAnalysisFields
 from app.models.email import Email
 from app.services import ai_agent
 from app.services.ai_agent import EmailAnalysisError
-from app.settings import NvidiaNimSettings, OllamaSettings
-
-
-@pytest.fixture(autouse=True)
-def stub_ollama_connector(monkeypatch):
-    monkeypatch.setattr(ai_agent, "OllamaChatClient", lambda **kwargs: kwargs)
+from app.settings import NvidiaNimSettings
 
 
 def make_email() -> Email:
@@ -96,67 +91,6 @@ def test_email_agent_prompt_uses_non_duplicative_submission_example(monkeypatch)
     ]
 
 
-def test_open_email_analysis_runtime_closes_its_client_and_reuses_it(monkeypatch):
-    lifecycle = []
-    ollama_clients = []
-    settings = OllamaSettings(
-        model="runtime-model",
-        host="http://127.0.0.1:11434",
-        timeout=30,
-        _env_file=None,
-    )
-
-    class FakeHttpxClient:
-        async def aclose(self):
-            lifecycle.append(("closed",))
-
-    class FakeOllamaClient:
-        def __init__(self, **kwargs):
-            ollama_clients.append(self)
-            lifecycle.append(("created", kwargs))
-            self._client = FakeHttpxClient()
-
-    connectors = []
-
-    def make_connector(**kwargs):
-        connector = object()
-        connectors.append((connector, kwargs.copy()))
-        return connector
-
-    monkeypatch.setattr(ai_agent, "OllamaAsyncClient", FakeOllamaClient)
-    monkeypatch.setattr(ai_agent, "OllamaChatClient", make_connector)
-    monkeypatch.setattr(ai_agent, "Agent", lambda **kwargs: kwargs)
-
-    async def exercise_runtime():
-        async with ai_agent.open_email_analysis_runtime(settings) as runtime:
-            agents = [runtime.create_agent(), runtime.create_agent()]
-            assert agents[0]["client"] is connectors[0][0]
-            assert agents[1]["client"] is connectors[1][0]
-            assert connectors[0][0] is not connectors[1][0]
-            assert len(lifecycle) == 1
-        assert lifecycle[-1] == ("closed",)
-
-    asyncio.run(exercise_runtime())
-
-    assert lifecycle == [
-        (
-            "created",
-            {
-                "host": "http://127.0.0.1:11434/",
-                "timeout": 30.0,
-            },
-        ),
-        ("closed",),
-    ]
-    assert len(connectors) == 2
-    for _, options in connectors:
-        assert options == {
-            "host": "http://127.0.0.1:11434/",
-            "model": "runtime-model",
-            "client": ollama_clients[0],
-        }
-
-
 def test_open_email_analysis_runtime_configures_nvidia_nim_client(monkeypatch):
     lifecycle = []
     connectors = []
@@ -217,9 +151,8 @@ def test_open_email_analysis_runtime_configures_nvidia_nim_client(monkeypatch):
         }
 
 
-def test_open_email_analysis_runtime_selects_nvidia_from_environment(monkeypatch):
+def test_open_email_analysis_runtime_uses_nvidia_settings_by_default(monkeypatch):
     lifecycle = []
-    monkeypatch.setenv("AI_PROVIDER", "nvidia")
     monkeypatch.setenv("NVIDIA_API_KEY", "test-api-key")
     monkeypatch.setenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
 

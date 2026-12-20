@@ -15,6 +15,8 @@ AUTH_ENV_VARS = (
     "CLERK_ISSUER",
     "CLERK_JWKS_URL",
     "CLERK_AUDIENCE",
+    "CLERK_PUBLISHABLE_KEY",
+    "CLERK_JWT_TEMPLATE",
     "CLERK_AUTHORIZED_PARTIES",
     "CLERK_SECRET_KEY",
     "CLERK_USER_PROFILE_URL",
@@ -258,14 +260,15 @@ def test_clerk_authentication_requires_verifier_and_portal_settings(monkeypatch)
         ValidationError,
         match=(
             "CLERK_ISSUER, CLERK_JWKS_URL, CLERK_AUDIENCE, "
-            "CLERK_USER_PROFILE_URL, CLERK_STREAMLIT_RETURN_URL, "
-            "CLERK_AUTHORIZED_PARTIES"
+            "CLERK_USER_PROFILE_URL, CLERK_AUTHORIZED_PARTIES"
         ),
     ):
         _auth_settings_without_dotenv()
 
 
-def test_streamlit_clerk_settings_do_not_require_backend_secret(monkeypatch):
+def test_clerk_frontend_settings_do_not_require_backend_secret_or_streamlit_url(
+    monkeypatch,
+):
     _clear_auth_environment(monkeypatch)
     monkeypatch.setenv("AUTH_MODE", "clerk")
     monkeypatch.setenv("CLERK_ISSUER", "https://example.clerk.accounts.dev")
@@ -282,14 +285,10 @@ def test_streamlit_clerk_settings_do_not_require_backend_secret(monkeypatch):
         "CLERK_USER_PROFILE_URL",
         "https://accounts.example.clerk.accounts.dev/user",
     )
-    monkeypatch.setenv(
-        "CLERK_STREAMLIT_RETURN_URL",
-        "https://email.example.com/",
-    )
-
     settings = _auth_settings_without_dotenv()
 
     assert settings.auth_mode == "clerk"
+    assert settings.clerk_streamlit_return_url is None
 
 
 def test_backend_clerk_settings_load_secret_separately(monkeypatch):

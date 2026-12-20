@@ -6,13 +6,15 @@ import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from starlette.responses import Response
+from starlette.responses import FileResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.authentication import ClerkTokenVerifier, get_report_subject
@@ -42,6 +44,7 @@ from app.workflows import email_report
 
 configure_logging()
 logger = logging.getLogger(__name__)
+WEB_ROOT = Path(__file__).resolve().parents[1] / "UI" / "web"
 
 
 @asynccontextmanager
@@ -127,11 +130,50 @@ class RuntimeTrustedHostMiddleware:
 
 
 app.add_middleware(RuntimeTrustedHostMiddleware)
+app.mount("/static", StaticFiles(directory=WEB_ROOT), name="static")
 
 
 @app.get("/")
 def root():
-    return {"message": "AI Email Personal Assistant API is running"}
+    return FileResponse(WEB_ROOT / "index.html")
+
+
+@app.get("/frontend-config")
+def frontend_config(request: Request):
+    """Return only public settings needed to initialize the browser application."""
+    settings: AuthSettings | None = getattr(
+        request.app.state,
+        "auth_settings",
+        None,
+    )
+    if settings is None:
+        settings = AuthSettings()
+
+    if settings.auth_mode != "clerk":
+        return {
+            "auth_mode": settings.auth_mode,
+            "gmail_local_oauth_enabled": settings.gmail_local_oauth_enabled,
+        }
+
+    if settings.clerk_publishable_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Clerk frontend sign-in is not configured.",
+        )
+
+    return {
+        "auth_mode": settings.auth_mode,
+        "gmail_local_oauth_enabled": False,
+        "clerk": {
+            "publishable_key": settings.clerk_publishable_key,
+            "jwt_template": settings.clerk_jwt_template,
+            "user_profile_url": str(settings.clerk_user_profile_url),
+            "authorized_parties": [
+                str(party).rstrip("/")
+                for party in settings.clerk_authorized_parties
+            ],
+        },
+    }
 
 
 def _require_clerk_subject(subject: str | None) -> str:

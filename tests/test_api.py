@@ -107,6 +107,7 @@ def set_clerk_auth_mode(monkeypatch):
             "clerk_issuer": "https://clerk.example.test",
             "clerk_jwks_url": "https://clerk.example.test/.well-known/jwks.json",
             "clerk_audience": "email-assistant-api",
+            "clerk_publishable_key": None,
             "clerk_authorized_parties": ["https://app.example.test"],
             "clerk_user_profile_url": "https://accounts.example.test/user",
             "clerk_streamlit_return_url": "https://app.example.test/",
@@ -222,10 +223,69 @@ def test_root():
     response = client.get("/")
 
     assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "<title>Daily briefing" in response.text
 
+
+def test_frontend_assets_are_served_from_static_path():
+    response = client.get("/static/app.js")
+
+    assert response.status_code == 200
+    assert "javascript" in response.headers["content-type"]
+    assert "initializeFrontend" in response.text
+
+
+def test_frontend_config_returns_development_mode_without_secrets():
+    response = client.get("/frontend-config")
+
+    assert response.status_code == 200
     assert response.json() == {
-        "message": "AI Email Personal Assistant API is running"
+        "auth_mode": "development",
+        "gmail_local_oauth_enabled": False,
     }
+
+
+def test_frontend_config_returns_public_clerk_settings_only(monkeypatch):
+    settings = AuthSettings.model_validate(
+        {
+            "auth_mode": "clerk",
+            "clerk_issuer": "https://clerk.example.test",
+            "clerk_jwks_url": "https://clerk.example.test/.well-known/jwks.json",
+            "clerk_audience": "email-assistant-api",
+            "clerk_publishable_key": "pk_test_public",
+            "clerk_jwt_template": "email-assistant-api",
+            "clerk_authorized_parties": ["https://app.example.test"],
+            "clerk_user_profile_url": "https://accounts.example.test/user",
+            "clerk_streamlit_return_url": "https://app.example.test/",
+        }
+    )
+    monkeypatch.setattr(app.state, "auth_settings", settings, raising=False)
+
+    response = client.get("/frontend-config")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "auth_mode": "clerk",
+        "gmail_local_oauth_enabled": False,
+        "clerk": {
+            "publishable_key": "pk_test_public",
+            "jwt_template": "email-assistant-api",
+            "user_profile_url": "https://accounts.example.test/user",
+            "authorized_parties": ["https://app.example.test"],
+        },
+    }
+    assert "secret" not in response.text.lower()
+
+
+def test_frontend_config_fails_explicitly_when_clerk_key_is_missing(monkeypatch):
+    set_clerk_auth_mode(monkeypatch)
+
+    response = client.get("/frontend-config")
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Clerk frontend sign-in is not configured."
+    )
 
 
 def test_api_rejects_untrusted_host_header():

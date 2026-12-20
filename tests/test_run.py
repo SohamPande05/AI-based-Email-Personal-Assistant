@@ -1,5 +1,7 @@
 import subprocess
 
+import pytest
+
 import run
 
 
@@ -24,7 +26,7 @@ class FakeProcess:
         if self.wait_error:
             self.wait_error = False
             raise subprocess.TimeoutExpired(
-                cmd="service",
+                cmd="application",
                 timeout=timeout if timeout is not None else 0,
             )
         if self.return_code is None and (self.terminated or self.killed):
@@ -35,92 +37,49 @@ class FakeProcess:
         self.killed = True
 
 
-def assert_backend_ready(backend: FakeProcess) -> None:
-    assert backend.poll() is None
-
-
-def test_run_services_cleans_backend_if_frontend_start_fails(monkeypatch, caplog):
-    backend = FakeProcess()
-    launches = iter([backend, OSError("frontend unavailable")])
+def test_run_services_starts_one_uvicorn_application(monkeypatch):
+    application = FakeProcess(return_code=0)
+    launched_commands = []
 
     def fake_popen(command):
-        assert command[0] == run.sys.executable
-        result = next(launches)
-        if isinstance(result, Exception):
-            raise result
-        return result
+        launched_commands.append(command)
+        return application
 
     monkeypatch.setattr(run.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(run, "wait_for_backend", assert_backend_ready)
 
-    assert run.main() == 1
-    assert backend.terminated
-    assert "error_type=OSError" in caplog.text
-    assert "frontend unavailable" not in caplog.text
+    assert run.run_services() == 0
+    assert launched_commands == [[
+        run.sys.executable,
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--reload",
+    ]]
+    assert not application.terminated
 
 
-def test_run_services_stops_other_service_when_one_exits(monkeypatch, caplog):
-    backend = FakeProcess()
-    frontend = FakeProcess(return_code=3)
-    processes = iter([backend, frontend])
+def test_run_services_stops_application_if_wait_is_interrupted(monkeypatch):
+    application = FakeProcess()
 
-    def fake_popen(command):
-        assert command[0] == run.sys.executable
-        return next(processes)
+    def interrupt_wait(timeout=None):
+        if application.terminated:
+            application.return_code = 0
+            return 0
+        raise KeyboardInterrupt
 
-    monkeypatch.setattr(run.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(run, "wait_for_backend", assert_backend_ready)
+    application.wait = interrupt_wait
+    monkeypatch.setattr(run.subprocess, "Popen", lambda command: application)
 
-    def fake_sleep(seconds):
-        assert seconds == run.POLL_INTERVAL
+    with pytest.raises(KeyboardInterrupt):
+        run.run_services()
 
-    monkeypatch.setattr(run.time, "sleep", fake_sleep)
-
-    assert run.run_services() == 3
-    assert backend.terminated
-    assert "exited with code 3" in caplog.text
+    assert application.terminated
 
 
 def test_stop_processes_kills_child_that_does_not_terminate():
-    process = FakeProcess(
-        wait_error=True
-    )
+    process = FakeProcess(wait_error=True)
 
     run.stop_processes([process])
 
     assert process.terminated
     assert process.killed
-
-
-def test_wait_for_backend_rejects_process_that_exits():
-    backend = FakeProcess(return_code=2)
-
-    try:
-        run.wait_for_backend(backend)
-    except RuntimeError as exc:
-        assert "exited before becoming ready" in str(exc)
-    else:
-        raise AssertionError("Expected backend startup failure.")
-
-
-def test_wait_for_backend_returns_after_successful_health_check(monkeypatch):
-    backend = FakeProcess()
-
-    class ReadyResponse:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            assert len(args) == 3
-            return False
-
-    def fake_urlopen(url, timeout):
-        assert url == run.BACKEND_URL
-        assert timeout == 1
-        return ReadyResponse()
-
-    monkeypatch.setattr(run, "urlopen", fake_urlopen)
-
-    run.wait_for_backend(backend)
