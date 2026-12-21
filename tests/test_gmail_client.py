@@ -1,6 +1,4 @@
 import base64
-from datetime import timezone
-
 import pytest
 from datetime import datetime, timezone
 from google.auth.exceptions import GoogleAuthError
@@ -50,6 +48,7 @@ class FakeMessages:
             list_requests if list_requests is not None else [list_request]
         )
         self.list_calls = []
+        self.get_calls = []
         self.message_requests = message_requests
 
     def list(self, *, userId, q, maxResults, pageToken=None):
@@ -59,9 +58,11 @@ class FakeMessages:
         )
         return next(self.list_requests)
 
-    def get(self, *, userId, id, format):
+    def get(self, *, userId, id, format, **kwargs):
         assert userId == "me"
-        assert format == "full"
+        self.get_calls.append(
+            {"id": id, "format": format, **kwargs}
+        )
         assert self.message_requests is not None
         return self.message_requests[id]
 
@@ -571,3 +572,130 @@ def test_fetch_emails_filters_selected_utc_date_across_pages(monkeypatch):
 def test_fetch_emails_rejects_invalid_max_results(max_results):
     with pytest.raises(ValueError, match="positive integer"):
         gmail_client.fetch_emails(max_results=max_results)
+
+
+def test_search_messages_returns_metadata_without_fetching_body(monkeypatch):
+    messages = FakeMessages(
+        list_request=FakeRequest(result={
+            "messages": [{"id": "email-1"}],
+            "nextPageToken": "next-page",
+        }),
+        message_requests={
+            "email-1": FakeRequest(result={
+                "id": "email-1",
+                "internalDate": "1792050600000",
+                "snippet": "Preview text",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Sender <sender@example.com>"},
+                        {"name": "Subject", "value": "Project update"},
+                    ],
+                },
+            })
+        },
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda **kwargs: FakeService(messages),
+    )
+
+    results, has_more = gmail_client.search_messages(
+        "project",
+        after_date=datetime(2026, 10, 1).date(),
+        before_date=datetime(2026, 10, 29).date(),
+        max_results=1,
+        access_token=SecretStr("request-scoped-token"),
+    )
+
+    assert len(results) == 1
+    assert results[0].id == "email-1"
+    assert results[0].snippet == "Preview text"
+    assert results[0].body is None
+    assert has_more is True
+    assert messages.list_calls == [
+        {
+            "q": (
+                "in:inbox -in:spam -in:trash project "
+                "after:2026/10/01 before:2026/10/30"
+            ),
+            "maxResults": 1,
+            "pageToken": None,
+        }
+    ]
+    assert messages.get_calls == [
+        {
+            "id": "email-1",
+            "format": "metadata",
+            "metadataHeaders": ["From", "Subject"],
+        }
+    ]
+
+
+def test_search_messages_fetches_body_only_when_requested(monkeypatch):
+    messages = FakeMessages(
+        list_request=FakeRequest(result={"messages": [{"id": "email-1"}]}),
+        message_requests={
+            "email-1": FakeRequest(result={
+                "id": "email-1",
+                "internalDate": "1792050600000",
+                "snippet": "Preview text",
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": [],
+                    "body": {"data": "RnVsbCBib2R5"},
+                },
+            })
+        },
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda **kwargs: FakeService(messages),
+    )
+
+    results, has_more = gmail_client.search_messages(
+        "project",
+        max_results=1,
+        include_body=True,
+    )
+
+    assert results[0].body == "Full body"
+    assert messages.get_calls == [{"id": "email-1", "format": "full"}]
+    assert has_more is False
+
+
+def test_search_messages_returns_empty_result_for_no_matches(monkeypatch):
+    messages = FakeMessages(
+        list_request=FakeRequest(result={"messages": []}),
+        message_requests={},
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda **kwargs: FakeService(messages),
+    )
+
+    results, has_more = gmail_client.search_messages("missing")
+
+    assert results == []
+    assert has_more is False
+    assert len(messages.list_calls) == 1
+
+
+def test_search_messages_does_not_hide_gmail_failures(monkeypatch):
+    failure = GoogleAuthError("sensitive transport detail")
+    messages = FakeMessages(
+        list_request=FakeRequest(error=failure),
+        message_requests={},
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda **kwargs: FakeService(messages),
+    )
+
+    with pytest.raises(GmailClientError, match="search messages") as exc_info:
+        gmail_client.search_messages("project")
+
+    assert exc_info.value.__cause__ is failure

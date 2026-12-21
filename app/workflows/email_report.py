@@ -11,6 +11,8 @@ from datetime import date, datetime, timezone
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 
+from opentelemetry.trace import Span
+
 from app.db.models import EmailRecord
 from app.db.repository import (
     EmailAlreadyProcessing,
@@ -21,6 +23,13 @@ from app.db.repository import (
 )
 from app.models.analysis import DailyReport, EmailAnalysis
 from app.models.email import Email
+from app.observability import (
+    get_current_trigger,
+    record_span_error,
+    set_span_attributes,
+    start_span,
+    start_unattached_span,
+)
 from app.services.ai_agent import (
     EmailAnalysisError,
     EmailAnalysisRuntime,
@@ -140,6 +149,13 @@ class _RunContext:
 
 
 @dataclass(frozen=True)
+class _RunPreparation:
+    repository: EmailRepository | None
+    mailbox_key: str
+    report_date: date
+
+
+@dataclass(frozen=True)
 class _EmailOutcome:
     analysis: EmailAnalysis | None = None
     error: Exception | None = None
@@ -162,10 +178,8 @@ def _require_mailbox_key(mailbox_key: str | None) -> str:
 def _prepare_run(
     selected_date: date | None,
     *,
-    gmail_access_token: SecretStr | None,
-    allow_local_gmail_oauth: bool,
     owner_subject: str | None,
-) -> _RunContext:
+) -> _RunPreparation:
     report_date = selected_date or datetime.now(timezone.utc).date()
     mailbox_key = (
         mailbox_key_for_subject(owner_subject)
@@ -176,24 +190,34 @@ def _prepare_run(
     if repository is not None:
         repository.purge_expired_data()
 
-    emails = load_emails(
-        selected_date=selected_date,
-        access_token=gmail_access_token,
-        allow_local_oauth=allow_local_gmail_oauth,
-    )
+    return _RunPreparation(repository, mailbox_key, report_date)
+
+
+def _start_run(
+    preparation: _RunPreparation,
+    emails: list[Email],
+) -> _RunContext:
+    repository = preparation.repository
     if repository is None:
-        return _RunContext(emails, None, None, {}, mailbox_key, report_date)
+        return _RunContext(
+            emails,
+            None,
+            None,
+            {},
+            preparation.mailbox_key,
+            preparation.report_date,
+        )
 
     # Collapse duplicate Gmail IDs before creating checkpoints for this run.
     emails = list({email.id: email for email in emails}.values())
-    run_id, records = repository.start_run(mailbox_key, emails)
+    run_id, records = repository.start_run(preparation.mailbox_key, emails)
     return _RunContext(
         emails,
         repository,
         run_id,
         records,
-        mailbox_key,
-        report_date,
+        preparation.mailbox_key,
+        preparation.report_date,
     )
 
 
@@ -254,6 +278,51 @@ def _record_failure(
 
 
 async def _process_email(
+    email: Email,
+    context: _RunContext,
+    analysis_runtime: EmailAnalysisRuntime | None,
+    parent_span: Span | None = None,
+) -> _EmailOutcome:
+    with start_span(
+        "email.process",
+        parent_span=parent_span,
+        attributes={
+            "app.component": "email_report",
+            "app.provider": "nvidia_nim",
+        },
+    ) as email_span:
+        outcome = await _process_email_inner(email, context, analysis_runtime)
+        if outcome.deferred:
+            set_span_attributes(
+                email_span,
+                {
+                    "app.deferred": True,
+                    "app.reused": False,
+                    "app.outcome": "deferred",
+                },
+            )
+        elif outcome.error is not None:
+            set_span_attributes(
+                email_span,
+                {
+                    "app.deferred": False,
+                    "app.reused": False,
+                },
+            )
+            record_span_error(email_span, outcome.error)
+        else:
+            set_span_attributes(
+                email_span,
+                {
+                    "app.deferred": False,
+                    "app.reused": outcome.reused,
+                    "app.outcome": "reused" if outcome.reused else "success",
+                },
+            )
+        return outcome
+
+
+async def _process_email_inner(
     email: Email,
     context: _RunContext,
     analysis_runtime: EmailAnalysisRuntime | None,
@@ -339,172 +408,253 @@ async def _iter_report_events(
 ) -> AsyncGenerator[WorkflowEvent, None]:
     request_start = time.perf_counter()
     load_start = time.perf_counter()
-    try:
-        context = await asyncio.to_thread(
-            _prepare_run,
-            selected_date,
-            gmail_access_token=gmail_access_token,
-            allow_local_gmail_oauth=allow_local_gmail_oauth,
-            owner_subject=owner_subject,
-        )
-    except (
-        EmailLoadError,
-        GmailClientError,
-        RepositoryConfigurationError,
-        SQLAlchemyError,
-    ) as exc:
-        raise ReportWorkflowError(
-            "Email source could not be loaded.",
-            stage="loading emails",
-        ) from exc
-
-    logger.info(
-        "Email source loaded count=%d duration_seconds=%.3f",
-        len(context.emails),
-        time.perf_counter() - load_start,
+    trigger = get_current_trigger() or "unspecified"
+    run_span = start_unattached_span(
+        "report.run",
+        attributes={
+            "app.component": "email_report",
+            "app.trigger": trigger,
+            "app.provider": "nvidia_nim",
+        },
     )
-
-    analyses_by_index: dict[int, EmailAnalysis] = {}
-    failed_count = 0
-    workflow_error: BaseException | None = None
-    active_tasks: dict[
-        asyncio.Task[_EmailOutcome],
-        tuple[int, Email, float],
-    ] = {}
+    run_finished = False
     try:
-        # Typed events let API callers choose their own progress representation.
-        yield WorkflowStarted(total=len(context.emails))
+        try:
+            with start_span(
+                "report.load_emails",
+                parent_span=run_span,
+                attributes={"app.component": "email_report"},
+            ) as load_span:
+                preparation = await asyncio.to_thread(
+                    _prepare_run,
+                    selected_date,
+                    owner_subject=owner_subject,
+                )
+                emails = await load_emails(
+                    selected_date=selected_date,
+                    access_token=gmail_access_token,
+                    allow_local_oauth=allow_local_gmail_oauth,
+                    runtime=analysis_runtime,
+                )
+                context = await asyncio.to_thread(
+                    _start_run,
+                    preparation,
+                    emails,
+                )
+                set_span_attributes(
+                    load_span,
+                    {
+                        "app.email_count": len(context.emails),
+                        "app.outcome": "success",
+                    },
+                )
+        except (
+            EmailLoadError,
+            GmailClientError,
+            RepositoryConfigurationError,
+            SQLAlchemyError,
+        ) as exc:
+            record_span_error(run_span, exc)
+            raise ReportWorkflowError(
+                "Email source could not be loaded.",
+                stage="loading emails",
+            ) from exc
+        except BaseException as exc:
+            record_span_error(run_span, exc)
+            raise
 
-        next_index = 0
-        while (
-            next_index < len(context.emails)
-            and len(active_tasks) < MAX_CONCURRENT_EMAIL_ANALYSES
-        ):
-            email = context.emails[next_index]
-            index = next_index + 1
-            yield EmailStarted(email=email, index=index, total=len(context.emails))
-            task = asyncio.create_task(
-                _process_email(email, context, analysis_runtime)
+        set_span_attributes(run_span, {"app.email_count": len(context.emails)})
+        logger.info(
+            "Email source loaded count=%d duration_seconds=%.3f",
+            len(context.emails),
+            time.perf_counter() - load_start,
+        )
+
+        analyses_by_index: dict[int, EmailAnalysis] = {}
+        failed_count = 0
+        workflow_error: BaseException | None = None
+        active_tasks: dict[
+            asyncio.Task[_EmailOutcome],
+            tuple[int, Email, float],
+        ] = {}
+        try:
+            # Typed events let API callers choose their own progress representation.
+            yield WorkflowStarted(total=len(context.emails))
+
+            next_index = 0
+            while (
+                next_index < len(context.emails)
+                and len(active_tasks) < MAX_CONCURRENT_EMAIL_ANALYSES
+            ):
+                email = context.emails[next_index]
+                index = next_index + 1
+                yield EmailStarted(email=email, index=index, total=len(context.emails))
+                task = asyncio.create_task(
+                    _process_email(email, context, analysis_runtime, run_span)
+                )
+                active_tasks[task] = (index, email, time.perf_counter())
+                next_index += 1
+
+            while active_tasks:
+                done, _ = await asyncio.wait(
+                    active_tasks,
+                    timeout=HEARTBEAT_INTERVAL_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    for index, _, _ in sorted(
+                        active_tasks.values(),
+                        key=lambda item: item[0],
+                    ):
+                        yield WorkflowHeartbeat(
+                            index=index,
+                            total=len(context.emails),
+                        )
+                    continue
+
+                for task in sorted(done, key=lambda item: active_tasks[item][0]):
+                    index, email, email_start = active_tasks.pop(task)
+                    outcome = task.result()
+
+                    if outcome.error is not None:
+                        failed_count += 1
+                        yield EmailFailed(
+                            email=email,
+                            index=index,
+                            total=len(context.emails),
+                            error=outcome.error,
+                            deferred=outcome.deferred,
+                        )
+                    else:
+                        if outcome.analysis is None:
+                            raise RuntimeError("Email workflow produced no result.")
+                        analyses_by_index[index] = outcome.analysis
+                        logger.info(
+                            "Email processing completed index=%d total=%d "
+                            "duration_seconds=%.3f reused=%s",
+                            index,
+                            len(context.emails),
+                            time.perf_counter() - email_start,
+                            outcome.reused,
+                        )
+                        yield EmailSucceeded(
+                            email=email,
+                            index=index,
+                            total=len(context.emails),
+                            analysis=outcome.analysis,
+                            reused=outcome.reused,
+                        )
+
+                    if next_index < len(context.emails):
+                        email = context.emails[next_index]
+                        next_index += 1
+                        next_email_index = next_index
+                        yield EmailStarted(
+                            email=email,
+                            index=next_email_index,
+                            total=len(context.emails),
+                        )
+                        task = asyncio.create_task(
+                            _process_email(email, context, analysis_runtime, run_span)
+                        )
+                        active_tasks[task] = (
+                            next_email_index,
+                            email,
+                            time.perf_counter(),
+                        )
+        except BaseException as exc:
+            workflow_error = exc
+            record_span_error(run_span, exc)
+            raise
+        finally:
+            for task in active_tasks:
+                if not task.done():
+                    task.cancel()
+            if active_tasks:
+                await asyncio.gather(*active_tasks, return_exceptions=True)
+            if context.repository is not None:
+                try:
+                    # Finalize persistence even if iteration or a consumer was interrupted.
+                    context.repository.finish_run(_require_run_id(context.run_id))
+                except Exception as finalization_error:
+                    if workflow_error is None:
+                        record_span_error(run_span, finalization_error)
+                        raise RunFinalizationError(
+                            "The processing run could not be finalized."
+                        ) from finalization_error
+                    logger.error(
+                        "Run finalization also failed while handling another error; "
+                        "primary_error_type=%s finalization_error_type=%s.",
+                        type(workflow_error).__name__,
+                        type(finalization_error).__name__,
+                    )
+
+        report_start = time.perf_counter()
+        with start_span(
+            "report.aggregate",
+            parent_span=run_span,
+            attributes={
+                "app.component": "email_report",
+                "app.successful_count": len(analyses_by_index),
+                "app.failed_count": failed_count,
+            },
+        ) as aggregate_span:
+            analyses = [
+                analyses_by_index[index]
+                for index in sorted(analyses_by_index)
+            ]
+            report = generate_daily_report(analyses)
+            set_span_attributes(
+                aggregate_span,
+                {
+                    "app.email_count": report.total_emails,
+                    "app.outcome": "success",
+                },
             )
-            active_tasks[task] = (index, email, time.perf_counter())
-            next_index += 1
-
-        while active_tasks:
-            done, _ = await asyncio.wait(
-                active_tasks,
-                timeout=HEARTBEAT_INTERVAL_SECONDS,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not done:
-                for index, _, _ in sorted(
-                    active_tasks.values(),
-                    key=lambda item: item[0],
-                ):
-                    yield WorkflowHeartbeat(
-                        index=index,
-                        total=len(context.emails),
-                    )
-                continue
-
-            for task in sorted(done, key=lambda item: active_tasks[item][0]):
-                index, email, email_start = active_tasks.pop(task)
-                outcome = task.result()
-
-                if outcome.error is not None:
-                    failed_count += 1
-                    yield EmailFailed(
-                        email=email,
-                        index=index,
-                        total=len(context.emails),
-                        error=outcome.error,
-                        deferred=outcome.deferred,
-                    )
-                else:
-                    if outcome.analysis is None:
-                        raise RuntimeError("Email workflow produced no result.")
-                    analyses_by_index[index] = outcome.analysis
-                    logger.info(
-                        "Email processing completed index=%d total=%d "
-                        "duration_seconds=%.3f reused=%s",
-                        index,
-                        len(context.emails),
-                        time.perf_counter() - email_start,
-                        outcome.reused,
-                    )
-                    yield EmailSucceeded(
-                        email=email,
-                        index=index,
-                        total=len(context.emails),
-                        analysis=outcome.analysis,
-                        reused=outcome.reused,
-                    )
-
-                if next_index < len(context.emails):
-                    email = context.emails[next_index]
-                    next_index += 1
-                    next_email_index = next_index
-                    yield EmailStarted(
-                        email=email,
-                        index=next_email_index,
-                        total=len(context.emails),
-                    )
-                    task = asyncio.create_task(
-                        _process_email(email, context, analysis_runtime)
-                    )
-                    active_tasks[task] = (
-                        next_email_index,
-                        email,
-                        time.perf_counter(),
-                    )
-    except BaseException as exc:
-        workflow_error = exc
-        raise
-    finally:
-        for task in active_tasks:
-            if not task.done():
-                task.cancel()
-        if active_tasks:
-            await asyncio.gather(*active_tasks, return_exceptions=True)
+        logger.info(
+            "Report generated duration_seconds=%.3f request_duration_seconds=%.3f",
+            time.perf_counter() - report_start,
+            time.perf_counter() - request_start,
+        )
         if context.repository is not None:
             try:
-                # Finalize persistence even if iteration or a consumer was interrupted.
-                context.repository.finish_run(_require_run_id(context.run_id))
-            except Exception as finalization_error:
-                if workflow_error is None:
-                    raise RunFinalizationError(
-                        "The processing run could not be finalized."
-                    ) from finalization_error
-                logger.error(
-                    "Run finalization also failed while handling another error; "
-                    "primary_error_type=%s finalization_error_type=%s.",
-                    type(workflow_error).__name__,
-                    type(finalization_error).__name__,
-                )
-
-    report_start = time.perf_counter()
-    analyses = [
-        analyses_by_index[index]
-        for index in sorted(analyses_by_index)
-    ]
-    report = generate_daily_report(analyses)
-    logger.info(
-        "Report generated duration_seconds=%.3f request_duration_seconds=%.3f",
-        time.perf_counter() - report_start,
-        time.perf_counter() - request_start,
-    )
-    if context.repository is not None:
-        context.repository.save_daily_history(
-            context.mailbox_key,
-            context.report_date,
-            "partial" if failed_count else "completed",
-            report.total_emails,
-            report.model_dump(mode="json"),
+                with start_span(
+                    "report.persist_history",
+                    parent_span=run_span,
+                    attributes={"app.component": "email_report"},
+                ) as persist_span:
+                    context.repository.save_daily_history(
+                        context.mailbox_key,
+                        context.report_date,
+                        "partial" if failed_count else "completed",
+                        report.total_emails,
+                        report.model_dump(mode="json"),
+                    )
+                    set_span_attributes(
+                        persist_span,
+                        {"app.outcome": "success"},
+                    )
+            except BaseException as exc:
+                record_span_error(run_span, exc)
+                raise
+        set_span_attributes(
+            run_span,
+            {
+                "app.successful_count": len(analyses),
+                "app.failed_count": failed_count,
+                "app.outcome": "partial" if failed_count else "success",
+            },
         )
-    yield WorkflowCompleted(
-        report=report,
-        successful=len(analyses),
-        failed=failed_count,
-    )
+        run_finished = True
+        run_span.end()
+        yield WorkflowCompleted(
+            report=report,
+            successful=len(analyses),
+            failed=failed_count,
+        )
+    finally:
+        if not run_finished:
+            run_span.end()
 
 
 async def generate_report(

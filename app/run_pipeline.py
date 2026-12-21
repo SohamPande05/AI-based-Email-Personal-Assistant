@@ -5,6 +5,7 @@ import logging
 
 from app.logging_config import configure_logging
 from app.models.analysis import DailyReport
+from app.observability import open_tracing, report_trigger_scope
 from app.services.ai_agent import (
     EmailAnalysisRuntime,
     open_email_analysis_runtime,
@@ -65,13 +66,15 @@ async def main(analysis_runtime: EmailAnalysisRuntime | None = None) -> None:
 
 
 async def run_pipeline() -> None:
-    async with open_email_analysis_runtime() as runtime:
-        await main(runtime)
+    with report_trigger_scope("cli"):
+        async with open_email_analysis_runtime() as runtime:
+            await main(runtime)
 
 
 def run_cli() -> int:
     try:
-        asyncio.run(run_pipeline())
+        with open_tracing():
+            asyncio.run(run_pipeline())
     except PipelineError as exc:
         logger.error(
             "Pipeline failed; error_type=%s.",

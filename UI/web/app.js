@@ -10,6 +10,10 @@ const dailyReportView = document.querySelector("#daily-report");
 const historyView = document.querySelector("#history");
 const refreshButton = document.querySelector("#refresh-button");
 const refreshLabel = document.querySelector("#refresh-label");
+const emailAssistantForm = document.querySelector("#email-assistant-form");
+const emailAssistantQuestion = document.querySelector("#email-assistant-question");
+const emailAssistantSubmit = document.querySelector("#email-assistant-submit");
+const emailAssistantAnswer = document.querySelector("#email-assistant-answer");
 const reportNotice = document.querySelector("#report-notice");
 const refreshProgress = document.querySelector("#refresh-progress");
 const historyList = document.querySelector("#history-list");
@@ -17,11 +21,13 @@ const historyDetail = document.querySelector("#history-detail");
 const appLoading = document.querySelector("#app-loading");
 const authGate = document.querySelector("#auth-gate");
 const workspaceShell = document.querySelector("#workspace-shell");
-const workspaceSidebarToggle = document.querySelector("#workspace-sidebar-toggle");
 const authError = document.querySelector("#auth-error");
 const authRetry = document.querySelector("#auth-retry");
 const clerkUserButton = document.querySelector("#clerk-user-button");
 const accountControls = document.querySelector("#account-controls");
+const accountMenu = document.querySelector("#account-menu");
+const accountMenuTrigger = document.querySelector("#account-menu-trigger");
+const accountMenuPanel = document.querySelector("#account-menu-panel");
 const gmailSettings = document.querySelector("#gmail-settings");
 const gmailStatusChip = document.querySelector("#gmail-status-chip");
 const gmailStatusMessage = document.querySelector("#gmail-status-message");
@@ -119,6 +125,46 @@ function describeApiError(error, operation) {
     return "Could not reach the report service. Check that the backend is running.";
   }
   return error instanceof Error ? error.message : "The report could not be loaded.";
+}
+
+async function askEmailAssistant(question) {
+  const requestAuthTransitionId = authTransitionId;
+  emailAssistantSubmit.disabled = true;
+  emailAssistantSubmit.setAttribute("aria-busy", "true");
+  emailAssistantAnswer.textContent = "Searching your inbox…";
+  emailAssistantAnswer.className = "email-assistant-answer";
+  emailAssistantAnswer.hidden = false;
+  try {
+    const response = await apiRequest("/email-assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question }),
+    });
+    const payload = await response.json();
+    if (requestAuthTransitionId !== authTransitionId) {
+      return;
+    }
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      typeof payload.answer !== "string" ||
+      !payload.answer.trim()
+    ) {
+      throw new TypeError("The email assistant returned an invalid answer.");
+    }
+    emailAssistantAnswer.textContent = payload.answer;
+  } catch (error) {
+    if (requestAuthTransitionId !== authTransitionId) {
+      return;
+    }
+    emailAssistantAnswer.textContent = describeApiError(error, "email assistant");
+    emailAssistantAnswer.classList.add("is-error");
+  } finally {
+    if (requestAuthTransitionId === authTransitionId) {
+      emailAssistantSubmit.disabled = false;
+      emailAssistantSubmit.removeAttribute("aria-busy");
+    }
+  }
 }
 
 function setReportNotice(message, tone = "") {
@@ -768,11 +814,13 @@ function showWorkspace(isSignedIn) {
   primaryNavigation.hidden = !isSignedIn;
   landingNavigation.hidden = isSignedIn;
   mobileMenuButton.hidden = !isSignedIn;
-  accountControls.hidden = !isSignedIn || frontendConfig?.auth_mode !== "clerk";
+  accountControls.hidden = !isSignedIn;
+  clerkUserButton.hidden = !isSignedIn || frontendConfig?.auth_mode !== "clerk";
   document.querySelector(".skip-link").href = isSignedIn
     ? "#main-content"
     : "#about";
   if (!isSignedIn) {
+    setAccountMenuOpen(false);
     gmailSettings.hidden = true;
   }
 }
@@ -781,6 +829,12 @@ function clearPrivateViews() {
   authTransitionId += 1;
   historyListRequestId += 1;
   historyDetailRequestId += 1;
+  emailAssistantForm.reset();
+  emailAssistantAnswer.textContent = "";
+  emailAssistantAnswer.className = "email-assistant-answer";
+  emailAssistantAnswer.hidden = true;
+  emailAssistantSubmit.disabled = false;
+  emailAssistantSubmit.removeAttribute("aria-busy");
   setRefreshButtonBusy(false);
   renderDailyReport({
     date: currentUtcDate(),
@@ -1000,6 +1054,15 @@ function mountClerkUserButton() {
   }
   clerkInstance.mountUserButton(clerkUserButton);
   userButtonMounted = true;
+}
+
+function setAccountMenuOpen(isOpen) {
+  accountMenuTrigger.setAttribute("aria-expanded", String(isOpen));
+  accountMenuTrigger.setAttribute(
+    "aria-label",
+    isOpen ? "Close account menu" : "Open account menu",
+  );
+  accountMenuPanel.hidden = !isOpen;
 }
 
 async function loadCurrentViewData() {
@@ -1594,6 +1657,14 @@ refreshButton.addEventListener("click", () => {
   void refreshDailyReport();
 });
 
+emailAssistantForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const question = emailAssistantQuestion.value.trim();
+  if (question) {
+    void askEmailAssistant(question);
+  }
+});
+
 gmailRefreshStatusButton.addEventListener("click", () => {
   void loadGmailStatus();
 });
@@ -1643,18 +1714,22 @@ emailSignUpButton.addEventListener("click", () => {
   void openClerkFlow("openSignUp");
 });
 
-workspaceSidebarToggle.addEventListener("click", () => {
-  const isExpanded = workspaceSidebarToggle.getAttribute("aria-expanded") === "true";
-  const nextExpanded = !isExpanded;
-  workspaceShell.classList.toggle("is-sidebar-collapsed", !nextExpanded);
-  workspaceSidebarToggle.setAttribute("aria-expanded", String(nextExpanded));
-  workspaceSidebarToggle.setAttribute(
-    "aria-label",
-    nextExpanded ? "Collapse account sidebar" : "Expand account sidebar",
-  );
-  workspaceSidebarToggle.title = nextExpanded
-    ? "Collapse account sidebar"
-    : "Expand account sidebar";
+accountMenuTrigger.addEventListener("click", () => {
+  const isOpen = accountMenuTrigger.getAttribute("aria-expanded") === "true";
+  setAccountMenuOpen(!isOpen);
+});
+
+document.addEventListener("click", (event) => {
+  if (!accountMenu.contains(event.target)) {
+    setAccountMenuOpen(false);
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && accountMenuTrigger.getAttribute("aria-expanded") === "true") {
+    setAccountMenuOpen(false);
+    accountMenuTrigger.focus();
+  }
 });
 
 mobileMenuButton.addEventListener("click", () => {

@@ -17,7 +17,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from httplib2 import HttpLib2Error
 from pydantic import SecretStr, ValidationError
-from app.models.email import Email
+from app.models.email import Email, GmailMessage
 from app.settings import AuthSettings
 
 
@@ -37,6 +37,8 @@ RETRY_BACKOFF_SECONDS = 0.5
 DEFAULT_GMAIL_QUERY = "in:inbox -in:spam -in:trash"
 # Messages requested per Gmail API call.
 GMAIL_PAGE_SIZE = 5
+MAX_GMAIL_SEARCH_RESULTS = 10
+MAX_GMAIL_SEARCH_PAGES = 5
 
 
 class GmailClientError(RuntimeError):
@@ -389,4 +391,185 @@ def fetch_emails(
             break
 
     return emails
+
+
+def _gmail_message_from_api(
+    message: dict,
+    index: int,
+    *,
+    include_body: bool,
+) -> GmailMessage:
+    try:
+        message_id = message.get("id")
+        if not isinstance(message_id, str) or not message_id:
+            raise ValueError("Gmail message is missing its ID.")
+
+        payload = message.get("payload", {})
+        if not isinstance(payload, dict):
+            raise ValueError("Gmail message payload must be an object.")
+
+        raw_headers = payload.get("headers", [])
+        if not isinstance(raw_headers, list):
+            raise ValueError("Gmail message headers must be an array.")
+
+        headers = {}
+        for header in raw_headers:
+            if not isinstance(header, dict):
+                raise ValueError("Gmail message header must be an object.")
+            name = header.get("name")
+            value = header.get("value")
+            if not isinstance(name, str) or not isinstance(value, str):
+                raise ValueError("Gmail message header is missing its name or value.")
+            headers[name.lower()] = value
+
+        timestamp_ms = int(message["internalDate"])
+        received_at = datetime.fromtimestamp(
+            timestamp_ms / 1000,
+            tz=timezone.utc,
+        )
+        snippet = message.get("snippet")
+        if not isinstance(snippet, str):
+            raise ValueError("Gmail message is missing its snippet.")
+
+        body = extract_body(payload) if include_body else None
+        return GmailMessage(
+            id=message_id,
+            sender=decode_header_value(headers.get("from", "")),
+            subject=decode_header_value(headers.get("subject", "")),
+            received_at=received_at,
+            snippet=snippet,
+            body=body,
+        )
+    except (
+        binascii.Error,
+        KeyError,
+        LookupError,
+        OverflowError,
+        OSError,
+        TypeError,
+        UnicodeError,
+        ValueError,
+        ValidationError,
+    ) as exc:
+        raise GmailClientError(
+            f"Gmail returned an invalid message at index {index}."
+        ) from exc
+
+
+def search_messages(
+    query: str,
+    *,
+    after_date: date | None = None,
+    before_date: date | None = None,
+    max_results: int = 5,
+    include_body: bool = False,
+    access_token: SecretStr | None = None,
+    allow_local_oauth: bool = False,
+) -> tuple[list[GmailMessage], bool]:
+    """Search the inbox and return bounded metadata, fetching bodies on request."""
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query must not be empty.")
+    if isinstance(max_results, bool) or not isinstance(max_results, int):
+        raise ValueError("max_results must be an integer.")
+    if not 1 <= max_results <= MAX_GMAIL_SEARCH_RESULTS:
+        raise ValueError(
+            f"max_results must be between 1 and {MAX_GMAIL_SEARCH_RESULTS}."
+        )
+    if not isinstance(include_body, bool):
+        raise ValueError("include_body must be a boolean.")
+    if (
+        after_date is not None
+        and before_date is not None
+        and after_date > before_date
+    ):
+        raise ValueError("after_date must be on or before before_date.")
+    if before_date == date.max:
+        raise ValueError("before_date is outside the supported search range.")
+
+    search_query = f"{DEFAULT_GMAIL_QUERY} {query.strip()}"
+    if after_date is not None:
+        search_query += f" after:{after_date:%Y/%m/%d}"
+    if before_date is not None:
+        inclusive_end = before_date + timedelta(days=1)
+        search_query += f" before:{inclusive_end:%Y/%m/%d}"
+
+    if access_token is not None:
+        service = get_gmail_service(access_token=access_token)
+    elif allow_local_oauth:
+        service = get_gmail_service(allow_local_oauth=True)
+    else:
+        service = get_gmail_service()
+
+    messages = []
+    page_token = None
+    has_more = False
+    message_index = 0
+    for _ in range(MAX_GMAIL_SEARCH_PAGES):
+        remaining = max_results - len(messages)
+        if remaining <= 0:
+            has_more = True
+            break
+
+        list_params = {
+            "userId": "me",
+            "q": search_query,
+            "maxResults": min(GMAIL_PAGE_SIZE, remaining),
+        }
+        if page_token is not None:
+            list_params["pageToken"] = page_token
+
+        response = _execute_request(
+            service.users().messages().list(**list_params),
+            "search messages",
+        )
+        page_refs = response.get("messages", [])
+        if not isinstance(page_refs, list):
+            raise GmailClientError("Gmail returned an invalid list of messages.")
+
+        for message_ref in page_refs:
+            if (
+                not isinstance(message_ref, dict)
+                or not isinstance(message_ref.get("id"), str)
+                or not message_ref["id"]
+            ):
+                raise GmailClientError(
+                    "Gmail returned an invalid message reference."
+                )
+
+            get_params = {
+                "userId": "me",
+                "id": message_ref["id"],
+                "format": "full" if include_body else "metadata",
+            }
+            if not include_body:
+                get_params["metadataHeaders"] = ["From", "Subject"]
+            message = _execute_request(
+                service.users().messages().get(**get_params),
+                "retrieve message",
+            )
+            messages.append(
+                _gmail_message_from_api(
+                    message,
+                    message_index,
+                    include_body=include_body,
+                )
+            )
+            message_index += 1
+            if len(messages) == max_results:
+                break
+
+        page_token = response.get("nextPageToken")
+        if page_token is not None and (
+            not isinstance(page_token, str) or not page_token
+        ):
+            raise GmailClientError("Gmail returned an invalid page token.")
+        if not page_token:
+            break
+        if len(messages) >= max_results:
+            has_more = True
+            break
+    else:
+        has_more = bool(page_token)
+
+    return messages, has_more
         

@@ -22,10 +22,23 @@ from app.db.repository import EmailRepository
 from app.db.session import get_database_url
 from app.logging_config import configure_logging
 from app.models.analysis import EmailAnalysis
+from app.models.email import Email
+from app.observability import (
+    flush_tracing,
+    open_tracing,
+    report_trigger_scope,
+    synthetic_content_capture_scope,
+)
 from app.services.ai_agent import (
     EmailAnalysisRuntime,
+    analyze_email,
     open_email_analysis_runtime,
 )
+from app.services.gmail_assistant import (
+    EmailAssistantRequest,
+    answer_email_question,
+)
+from app.services.gmail_client import GmailClientError
 from app.services.email_background_worker import run_local_email_polling_worker
 from app.services.clerk_gmail import (
     ClerkGoogleAccountClient,
@@ -37,7 +50,7 @@ from app.services.clerk_gmail import (
     GoogleAccountNotConnected,
     GMAIL_READONLY_SCOPE,
 )
-from app.settings import AuthSettings, ClerkBackendSettings
+from app.settings import AuthSettings, ClerkBackendSettings, LangfuseSettings
 from app.services.report_generator import generate_daily_report
 from app.workflows import email_report
 
@@ -61,27 +74,39 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         )
 
     try:
-        async with open_email_analysis_runtime() as runtime:
-            application.state.email_analysis_runtime = runtime
-            polling_task: asyncio.Task[None] | None = None
-            if auth_settings.gmail_local_oauth_enabled:
-                polling_task = asyncio.create_task(
-                    run_local_email_polling_worker(runtime)
-                )
-                application.state.email_polling_task = polling_task
-            try:
-                yield
-            finally:
-                if polling_task is not None:
-                    polling_task.cancel()
-                    await asyncio.gather(polling_task, return_exceptions=True)
-                    del application.state.email_polling_task
-                del application.state.email_analysis_runtime
+        langfuse_settings = LangfuseSettings()
+        if (
+            auth_settings.app_env == "production"
+            and langfuse_settings.capture_content_on_failure
+        ):
+            raise ValueError(
+                "LANGFUSE_CAPTURE_CONTENT_ON_FAILURE requires APP_ENV=development."
+            )
+        application.state.langfuse_settings = langfuse_settings
+        with open_tracing(langfuse_settings):
+            async with open_email_analysis_runtime() as runtime:
+                application.state.email_analysis_runtime = runtime
+                polling_task: asyncio.Task[None] | None = None
+                if auth_settings.gmail_local_oauth_enabled:
+                    polling_task = asyncio.create_task(
+                        run_local_email_polling_worker(runtime)
+                    )
+                    application.state.email_polling_task = polling_task
+                try:
+                    yield
+                finally:
+                    if polling_task is not None:
+                        polling_task.cancel()
+                        await asyncio.gather(polling_task, return_exceptions=True)
+                        del application.state.email_polling_task
+                    del application.state.email_analysis_runtime
     finally:
         if hasattr(application.state, "clerk_token_verifier"):
             del application.state.clerk_token_verifier
         if hasattr(application.state, "clerk_google_account_client"):
             del application.state.clerk_google_account_client
+        if hasattr(application.state, "langfuse_settings"):
+            del application.state.langfuse_settings
         del application.state.auth_settings
 
 
@@ -427,25 +452,26 @@ async def daily_report(
         subject,
     )
     try:
-        runtime: EmailAnalysisRuntime | None = getattr(
-            app.state,
-            "email_analysis_runtime",
-            None,
-        )
-        if runtime is None:
+        with report_trigger_scope("api"):
+            runtime: EmailAnalysisRuntime | None = getattr(
+                app.state,
+                "email_analysis_runtime",
+                None,
+            )
+            if runtime is None:
+                return await email_report.generate_report(
+                    selected_date,
+                    gmail_access_token=access_token,
+                    allow_local_gmail_oauth=allow_local_oauth,
+                    owner_subject=subject,
+                )
             return await email_report.generate_report(
                 selected_date,
+                analysis_runtime=runtime,
                 gmail_access_token=access_token,
                 allow_local_gmail_oauth=allow_local_oauth,
                 owner_subject=subject,
             )
-        return await email_report.generate_report(
-            selected_date,
-            analysis_runtime=runtime,
-            gmail_access_token=access_token,
-            allow_local_gmail_oauth=allow_local_oauth,
-            owner_subject=subject,
-        )
     except email_report.ReportWorkflowError as exc:
         logger.error(
             "Failed while %s. Failed to generate daily report; error_type=%s.",
@@ -465,6 +491,117 @@ async def daily_report(
             status_code=500,
             detail="Daily report could not be generated. Check the server logs.",
         ) from exc
+
+
+@app.post("/email-assistant")
+async def email_assistant(
+    request: Request,
+    payload: EmailAssistantRequest,
+    subject: str | None = Depends(get_report_subject),
+):
+    """Answer an email question through MAF and its request-scoped Gmail tool."""
+    access_token, allow_local_oauth = await _report_gmail_credentials(
+        request,
+        subject,
+    )
+    runtime: EmailAnalysisRuntime | None = getattr(
+        app.state,
+        "email_analysis_runtime",
+        None,
+    )
+    try:
+        if runtime is None:
+            async with open_email_analysis_runtime() as temporary_runtime:
+                answer = await answer_email_question(
+                    temporary_runtime,
+                    payload.question,
+                    access_token=access_token,
+                    allow_local_oauth=allow_local_oauth,
+                )
+        else:
+            answer = await answer_email_question(
+                runtime,
+                payload.question,
+                access_token=access_token,
+                allow_local_oauth=allow_local_oauth,
+            )
+    except GmailClientError as exc:
+        logger.warning(
+            "Email assistant Gmail retrieval failed; error_type=%s.",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Gmail search could not be completed.",
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "Email assistant request failed; error_type=%s.",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The email assistant could not complete the request.",
+        ) from exc
+
+    return {"answer": answer}
+
+
+@app.post("/debug/langfuse-synthetic-trace")
+async def langfuse_synthetic_trace(request: Request):
+    """Create one local-only Langfuse trace from a fixed synthetic email."""
+    auth_settings: AuthSettings = request.app.state.auth_settings
+    tracing_settings: LangfuseSettings = request.app.state.langfuse_settings
+    client_host = request.client.host if request.client is not None else None
+    if (
+        auth_settings.app_env != "development"
+        or not tracing_settings.enabled
+        or not tracing_settings.capture_synthetic_content
+        or client_host not in {"127.0.0.1", "::1"}
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Synthetic trace testing is not enabled.",
+        )
+
+    runtime: EmailAnalysisRuntime | None = getattr(
+        request.app.state,
+        "email_analysis_runtime",
+        None,
+    )
+    if runtime is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The email analysis runtime is unavailable.",
+        )
+
+    synthetic_email = Email(
+        id="synthetic-langfuse-test",
+        sender="sender@example.invalid",
+        subject="Synthetic Langfuse tracing test",
+        received_at=datetime(2030, 1, 14, 9, 0, tzinfo=timezone.utc),
+        body=(
+            "This is synthetic test content. Please review the sample plan by "
+            "January 15, 2030, and attend a sample project meeting on January "
+            "16, 2030 at 10:00 UTC."
+        ),
+    )
+    try:
+        with synthetic_content_capture_scope():
+            await analyze_email(synthetic_email, runtime=runtime)
+        if not flush_tracing():
+            raise RuntimeError("The Langfuse trace could not be flushed.")
+    except Exception as exc:
+        logger.warning(
+            "Synthetic Langfuse trace failed; error_type=%s.",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The synthetic Langfuse trace could not be completed.",
+        ) from exc
+
+    return {"message": "Synthetic Langfuse trace sent."}
 
 
 def format_sse(data: dict) -> str:
@@ -501,58 +638,66 @@ async def daily_report_event_stream(
                 allow_local_gmail_oauth=allow_local_gmail_oauth,
                 owner_subject=owner_subject,
             )
-        async for event in events:
-            if isinstance(event, email_report.WorkflowStarted):
-                yield format_sse({
-                    "type": "started",
-                    "total": event.total,
-                    "message": f"Loaded {event.total} emails.",
-                })
-            elif isinstance(event, email_report.EmailStarted):
-                yield format_sse({
-                    "type": "progress",
-                    "current": event.index,
-                    "total": event.total,
-                    "subject": event.email.subject,
-                    "message": f"Analyzing email {event.index} of {event.total}.",
-                })
-            elif isinstance(event, email_report.WorkflowHeartbeat):
-                yield ": keep-alive\n\n"
-            elif isinstance(event, email_report.EmailSucceeded):
-                yield format_sse({
-                    "type": "email_completed",
-                    "current": event.index,
-                    "total": event.total,
-                    "subject": event.email.subject,
-                    "analysis": event.analysis.model_dump(mode="json"),
-                })
-            elif isinstance(event, email_report.EmailFailed):
-                logger.error(
-                    "Email processing failed index=%d total=%d error_type=%s.",
-                    event.index,
-                    event.total,
-                    email_report.error_type_summary(event.error),
-                )
-                message = (
-                    "This email is already being processed by another request."
-                    if event.deferred
-                    else "Email analysis failed. Check the server logs."
-                )
-                yield format_sse({
-                    "type": "email_error",
-                    "current": event.index,
-                    "total": event.total,
-                    "subject": event.email.subject,
-                    "message": message,
-                })
-            elif isinstance(event, email_report.WorkflowCompleted):
-                yield format_sse({
-                    "type": "completed",
-                    "status": "partial" if event.failed else "success",
-                    "successful": event.successful,
-                    "failed": event.failed,
-                    "report": event.report.model_dump(mode="json"),
-                })
+        try:
+            while True:
+                try:
+                    with report_trigger_scope("api_stream"):
+                        event = await events.__anext__()
+                except StopAsyncIteration:
+                    break
+                if isinstance(event, email_report.WorkflowStarted):
+                    yield format_sse({
+                        "type": "started",
+                        "total": event.total,
+                        "message": f"Loaded {event.total} emails.",
+                    })
+                elif isinstance(event, email_report.EmailStarted):
+                    yield format_sse({
+                        "type": "progress",
+                        "current": event.index,
+                        "total": event.total,
+                        "subject": event.email.subject,
+                        "message": f"Analyzing email {event.index} of {event.total}.",
+                    })
+                elif isinstance(event, email_report.WorkflowHeartbeat):
+                    yield ": keep-alive\n\n"
+                elif isinstance(event, email_report.EmailSucceeded):
+                    yield format_sse({
+                        "type": "email_completed",
+                        "current": event.index,
+                        "total": event.total,
+                        "subject": event.email.subject,
+                        "analysis": event.analysis.model_dump(mode="json"),
+                    })
+                elif isinstance(event, email_report.EmailFailed):
+                    logger.error(
+                        "Email processing failed index=%d total=%d error_type=%s.",
+                        event.index,
+                        event.total,
+                        email_report.error_type_summary(event.error),
+                    )
+                    message = (
+                        "This email is already being processed by another request."
+                        if event.deferred
+                        else "Email analysis failed. Check the server logs."
+                    )
+                    yield format_sse({
+                        "type": "email_error",
+                        "current": event.index,
+                        "total": event.total,
+                        "subject": event.email.subject,
+                        "message": message,
+                    })
+                elif isinstance(event, email_report.WorkflowCompleted):
+                    yield format_sse({
+                        "type": "completed",
+                        "status": "partial" if event.failed else "success",
+                        "successful": event.successful,
+                        "failed": event.failed,
+                        "report": event.report.model_dump(mode="json"),
+                    })
+        finally:
+            await events.aclose()
     except Exception as exc:
         if isinstance(exc, email_report.ReportWorkflowError):
             logger.error(

@@ -60,6 +60,73 @@
         </nav>
 
         <div class="topbar-meta" id="account-controls" hidden>
+          <div class="account-menu" id="account-menu">
+            <button
+              class="account-menu-trigger"
+              id="account-menu-trigger"
+              type="button"
+              aria-label="Open account menu"
+              aria-expanded="false"
+              aria-controls="account-menu-panel"
+            >
+              Menu
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            <div class="account-menu-panel" id="account-menu-panel" hidden>
+              <section
+                class="content-card gmail-settings"
+                id="gmail-settings"
+                aria-labelledby="gmail-settings-title"
+                hidden
+              >
+                <div class="card-heading">
+                  <div>
+                    <p class="card-overline">CONNECTED ACCOUNT</p>
+                    <h2 id="gmail-settings-title">Gmail</h2>
+                  </div>
+                  <span class="gmail-status-chip" id="gmail-status-chip">Checking connection…</span>
+                </div>
+                <div class="gmail-settings-body">
+                  <p class="gmail-status-message" id="gmail-status-message">
+                    Checking your Google connection.
+                  </p>
+                  <div class="gmail-actions">
+                    <a class="button button-primary" id="gmail-connect-link" href="#" hidden>
+                      Connect Google
+                    </a>
+                    <button
+                      class="button button-destructive"
+                      id="gmail-disconnect-button"
+                      type="button"
+                      hidden
+                    >
+                      Disconnect Gmail
+                    </button>
+                    <button
+                      class="button button-ghost"
+                      id="gmail-refresh-status-button"
+                      type="button"
+                    >
+                      Refresh status
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <section class="content-card workspace-help" aria-labelledby="workspace-help-title">
+                <p class="card-overline">YOUR WORKSPACE</p>
+                <h2 id="workspace-help-title">A little more focus, every day.</h2>
+                <p>Connect Gmail with read access to create a private daily overview of your inbox.</p>
+                <ul>
+                  <li>Priority messages</li>
+                  <li>Action items and deadlines</li>
+                  <li>Upcoming events and saved reports</li>
+                </ul>
+              </section>
+            </div>
+          </div>
           <div class="clerk-user-button" id="clerk-user-button"></div>
         </div>
       </div>
@@ -196,79 +263,7 @@
     </section>
 
     <div class="workspace-shell" id="workspace-shell" hidden>
-      <div class="workspace-sidebar-region" id="workspace-sidebar-region">
-        <button
-          class="workspace-sidebar-toggle"
-          id="workspace-sidebar-toggle"
-          type="button"
-          aria-label="Collapse account sidebar"
-          aria-expanded="true"
-          aria-controls="workspace-sidebar"
-          title="Collapse account sidebar"
-        >
-          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="m14 5-7 7 7 7" />
-          </svg>
-        </button>
-        <aside
-          class="workspace-sidebar"
-          id="workspace-sidebar"
-          aria-label="Connected account and workspace information"
-        >
-          <section
-            class="content-card gmail-settings"
-            id="gmail-settings"
-            aria-labelledby="gmail-settings-title"
-            hidden
-          >
-            <div class="card-heading">
-              <div>
-                <p class="card-overline">CONNECTED ACCOUNT</p>
-                <h2 id="gmail-settings-title">Gmail</h2>
-              </div>
-              <span class="gmail-status-chip" id="gmail-status-chip">Checking connection…</span>
-            </div>
-            <div class="gmail-settings-body">
-              <p class="gmail-status-message" id="gmail-status-message">
-                Checking your Google connection.
-              </p>
-              <div class="gmail-actions">
-                <a class="button button-primary" id="gmail-connect-link" href="#" hidden>
-                  Connect Google
-                </a>
-                <button
-                  class="button button-destructive"
-                  id="gmail-disconnect-button"
-                  type="button"
-                  hidden
-                >
-                  Disconnect Gmail
-                </button>
-                <button
-                  class="button button-ghost"
-                  id="gmail-refresh-status-button"
-                  type="button"
-                >
-                  Refresh status
-                </button>
-              </div>
-            </div>
-          </section>
-
-          <section class="content-card workspace-help" aria-labelledby="workspace-help-title">
-            <p class="card-overline">YOUR WORKSPACE</p>
-            <h2 id="workspace-help-title">A little more focus, every day.</h2>
-            <p>Connect Gmail with read access to create a private daily overview of your inbox.</p>
-            <ul>
-              <li>Priority messages</li>
-              <li>Action items and deadlines</li>
-              <li>Upcoming events and saved reports</li>
-            </ul>
-          </section>
-        </aside>
-      </div>
-
-    <main class="page-container" id="main-content" hidden>
+      <main class="page-container" id="main-content" hidden>
       <section class="page-view" id="daily-report" aria-labelledby="page-title">
         <div class="page-heading">
           <div class="page-heading-copy">
@@ -314,6 +309,39 @@
           <progress class="progress-bar" id="refresh-progress-bar" max="1" value="0"></progress>
           <p class="refresh-progress-current" id="refresh-progress-current"></p>
           <ul class="refresh-progress-list" id="refresh-progress-list"></ul>
+        </section>
+
+        <section class="content-card email-assistant-card" aria-labelledby="email-assistant-title">
+          <div class="card-heading">
+            <div>
+              <p class="card-overline">ASK YOUR INBOX</p>
+              <h2 id="email-assistant-title">Find an email</h2>
+              <p class="section-context">
+                Ask a question. The assistant searches Gmail when needed.
+              </p>
+            </div>
+          </div>
+          <form class="email-assistant-form" id="email-assistant-form">
+            <label for="email-assistant-question">What would you like to find?</label>
+            <textarea
+              id="email-assistant-question"
+              name="question"
+              maxlength="4000"
+              rows="2"
+              placeholder="Find the latest email about the project timeline"
+              required
+            ></textarea>
+            <button class="button button-primary" id="email-assistant-submit" type="submit">
+              Ask inbox
+            </button>
+          </form>
+          <div
+            class="email-assistant-answer"
+            id="email-assistant-answer"
+            role="status"
+            aria-live="polite"
+            hidden
+          ></div>
         </section>
 
         <section class="section-block" aria-labelledby="overview-title">

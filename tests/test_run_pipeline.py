@@ -49,6 +49,15 @@ def make_email(email_id: str = "email-1") -> Email:
     )
 
 
+async def _return_value(value):
+    return value
+
+
+async def _record_load_call(calls, kwargs):
+    calls.append(kwargs)
+    return []
+
+
 def test_email_analyses_run_with_bounded_concurrency(monkeypatch):
     emails = [make_email(f"email-{index}") for index in range(7)]
     active = 0
@@ -58,7 +67,7 @@ def test_email_analyses_run_with_bounded_concurrency(monkeypatch):
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: emails,
+        lambda selected_date=None, **kwargs: _return_value(emails),
     )
 
     def generate_report(analyses):
@@ -122,7 +131,7 @@ def test_stream_saves_partial_daily_history(monkeypatch):
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: emails,
+        lambda selected_date=None, **kwargs: _return_value(emails),
     )
     monkeypatch.setattr(email_report, "analyze_email", analyze)
 
@@ -153,7 +162,7 @@ def test_stream_saves_partial_daily_history(monkeypatch):
 def test_process_all_emails_reports_load_failure(monkeypatch):
     failure = EmailLoadError("Gmail retrieval failed.")
 
-    def fail_to_load(selected_date=None, **kwargs):
+    async def fail_to_load(selected_date=None, **kwargs):
         raise failure
 
     monkeypatch.setattr(email_report, "load_emails", fail_to_load)
@@ -174,7 +183,7 @@ def test_report_without_verified_owner_fails_before_loading_in_clerk_mode(
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda **kwargs: load_calls.append(kwargs),
+        lambda **kwargs: _record_load_call(load_calls, kwargs),
     )
 
     with pytest.raises(email_report.ReportWorkflowError) as exc_info:
@@ -190,7 +199,7 @@ def test_process_all_emails_reports_analysis_failure(monkeypatch):
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: [email],
+        lambda selected_date=None, **kwargs: _return_value([email]),
     )
 
     async def fail_to_analyze(email):
@@ -221,7 +230,7 @@ def test_process_all_emails_reuses_persisted_analysis(monkeypatch):
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: [email],
+        lambda selected_date=None, **kwargs: _return_value([email]),
     )
 
     async def analyze(source_email):
@@ -250,7 +259,7 @@ def test_process_all_emails_reports_report_generation_failure(monkeypatch):
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: [email],
+        lambda selected_date=None, **kwargs: _return_value([email]),
     )
 
     async def analyze(email):
@@ -280,7 +289,7 @@ def test_process_all_emails_preserves_original_if_failure_recording_fails(
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: [email],
+        lambda selected_date=None, **kwargs: _return_value([email]),
     )
     monkeypatch.setattr(
         email_report,
@@ -318,7 +327,7 @@ def test_run_finalization_failure_does_not_replace_analysis_failure(monkeypatch)
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: [email],
+        lambda selected_date=None, **kwargs: _return_value([email]),
     )
     monkeypatch.setattr(
         email_report,

@@ -1,10 +1,12 @@
 """Uses NVIDIA NIM to analyze emails and extract structured insights."""
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import date
 from typing import Any, Literal, cast
 
 from agent_framework import Agent
@@ -18,10 +20,17 @@ from agent_framework.exceptions import (
 )
 from agent_framework.openai import OpenAIChatCompletionClient
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, SecretStr, ValidationError
 
 from app.models.analysis import EmailAnalysis
 from app.models.email import Email
+from app.observability import record_failure_io, set_span_attributes, start_span
+from app.services.gmail_assistant import (
+    GmailReportTool,
+    GmailSearchTool,
+    create_email_assistant_agent,
+    create_email_report_loader_agent,
+)
 from app.settings import NvidiaNimSettings
 
 logger = logging.getLogger(__name__)
@@ -87,6 +96,34 @@ class EmailAnalysisRuntime:
             instructions=instructions,
         )
 
+    def create_email_assistant_agent(
+        self,
+        *,
+        access_token: SecretStr | None = None,
+        allow_local_oauth: bool = False,
+    ) -> tuple[Agent[Any], GmailSearchTool]:
+        return create_email_assistant_agent(
+            self._client,
+            self._settings,
+            access_token=access_token,
+            allow_local_oauth=allow_local_oauth,
+        )
+
+    def create_email_report_loader_agent(
+        self,
+        *,
+        selected_date: date | None,
+        access_token: SecretStr | None = None,
+        allow_local_oauth: bool = False,
+    ) -> tuple[Agent[Any], GmailReportTool]:
+        return create_email_report_loader_agent(
+            self._client,
+            self._settings,
+            selected_date=selected_date,
+            access_token=access_token,
+            allow_local_oauth=allow_local_oauth,
+        )
+
 
 async def _wait_before_analysis_retry(attempt: int) -> None:
     logger.warning(
@@ -95,6 +132,29 @@ async def _wait_before_analysis_retry(attempt: int) -> None:
         MAX_ANALYSIS_ATTEMPTS,
     )
     await asyncio.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
+
+
+def _agent_model_name(agent: Any) -> str | None:
+    model = getattr(getattr(agent, "client", None), "model", None)
+    return model if isinstance(model, str) and model else None
+
+
+def _extract_raw_agent_output(response: Any) -> str | None:
+    """Serialize raw model output for optional failure-only debug tracing."""
+    value = getattr(response, "value", None)
+    if value is not None:
+        if isinstance(value, BaseModel):
+            return value.model_dump_json()
+        if isinstance(value, str):
+            return value
+        try:
+            return json.dumps(value, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return str(value)
+    text = getattr(response, "text", None)
+    if isinstance(text, str) and text:
+        return text
+    return None
 
 
 async def run_specialist(
@@ -106,68 +166,109 @@ async def run_specialist(
     stage: str,
 ) -> tuple[BaseModel, int]:
     """Run one structured specialist stage with bounded transient retries."""
-    for attempt in range(1, MAX_ANALYSIS_ATTEMPTS + 1):
-        try:
-            response = await agent.run(
-                prompt,
-                options={"response_format": response_model},
+    span_attributes: dict[str, Any] = {
+        "app.component": "email_analysis",
+        "app.provider": "nvidia_nim",
+        "app.stage": stage,
+        "app.max_attempts": MAX_ANALYSIS_ATTEMPTS,
+    }
+    model_name = _agent_model_name(agent)
+    if model_name is not None:
+        span_attributes["app.model"] = model_name
+
+    with start_span("email.analysis.stage", attributes=span_attributes) as stage_span:
+        for attempt in range(1, MAX_ANALYSIS_ATTEMPTS + 1):
+            set_span_attributes(
+                stage_span,
+                {
+                    "app.attempt": attempt,
+                    "app.retry_count": attempt - 1,
+                },
             )
-        except AgentFrameworkException as exc:
-            status_code = getattr(exc, "status_code", None)
-            # Authentication, invalid requests, and filtered content should fail fast.
-            is_retryable = (
-                isinstance(exc, ChatClientException)
-                and not isinstance(
-                    exc,
-                    (
-                        ChatClientInvalidAuthException,
-                        ChatClientInvalidRequestException,
-                        ChatClientInvalidResponseException,
-                        ChatClientContentFilterException,
-                    ),
+            try:
+                response = await agent.run(
+                    prompt,
+                    options={"response_format": response_model},
                 )
-                and (
-                    status_code is None
-                    or status_code == 429
-                    or (isinstance(status_code, int) and status_code >= 500)
+            except AgentFrameworkException as exc:
+                status_code = getattr(exc, "status_code", None)
+                # Authentication, invalid requests, and filtered content should fail fast.
+                is_retryable = (
+                    isinstance(exc, ChatClientException)
+                    and not isinstance(
+                        exc,
+                        (
+                            ChatClientInvalidAuthException,
+                            ChatClientInvalidRequestException,
+                            ChatClientInvalidResponseException,
+                            ChatClientContentFilterException,
+                        ),
+                    )
+                    and (
+                        status_code is None
+                        or status_code == 429
+                        or (isinstance(status_code, int) and status_code >= 500)
+                    )
                 )
+                if is_retryable and attempt < MAX_ANALYSIS_ATTEMPTS:
+                    await _wait_before_analysis_retry(attempt)
+                    continue
+                record_failure_io(
+                    stage_span,
+                    input_text=prompt,
+                    output_text=f"error:{type(exc).__name__}",
+                )
+                raise EmailAnalysisError(
+                    f"AI agent failed to analyze email '{email_id}' during {stage}: {exc}"
+                ) from exc
+
+            response_value = getattr(response, "value", None)
+            if response_value is None:
+                if attempt < MAX_ANALYSIS_ATTEMPTS:
+                    await _wait_before_analysis_retry(attempt)
+                    continue
+                record_failure_io(
+                    stage_span,
+                    input_text=prompt,
+                    output_text=_extract_raw_agent_output(response),
+                )
+                raise EmailAnalysisError(
+                    f"AI agent returned no structured {stage} for email '{email_id}'."
+                )
+
+            try:
+                fields = response_model.model_validate(response_value)
+            except ValidationError as exc:
+                if attempt < MAX_ANALYSIS_ATTEMPTS:
+                    await _wait_before_analysis_retry(attempt)
+                    continue
+                record_failure_io(
+                    stage_span,
+                    input_text=prompt,
+                    output_text=_extract_raw_agent_output(response),
+                )
+                raise EmailAnalysisError(
+                    f"AI agent returned an invalid {stage} for email '{email_id}'."
+                ) from exc
+
+            set_span_attributes(
+                stage_span,
+                {
+                    "app.attempt": attempt,
+                    "app.retry_count": attempt - 1,
+                    "app.outcome": "success",
+                },
             )
-            if is_retryable and attempt < MAX_ANALYSIS_ATTEMPTS:
-                await _wait_before_analysis_retry(attempt)
-                continue
-            raise EmailAnalysisError(
-                f"AI agent failed to analyze email '{email_id}' during {stage}: {exc}"
-            ) from exc
-
-        response_value = getattr(response, "value", None)
-        if response_value is None:
-            if attempt < MAX_ANALYSIS_ATTEMPTS:
-                await _wait_before_analysis_retry(attempt)
-                continue
-            raise EmailAnalysisError(
-                f"AI agent returned no structured {stage} for email '{email_id}'."
+            logger.info(
+                "email_analysis_stage_completed stage=%s attempts=%d",
+                stage,
+                attempt,
             )
+            return fields, attempt
 
-        try:
-            fields = response_model.model_validate(response_value)
-        except ValidationError as exc:
-            if attempt < MAX_ANALYSIS_ATTEMPTS:
-                await _wait_before_analysis_retry(attempt)
-                continue
-            raise EmailAnalysisError(
-                f"AI agent returned an invalid {stage} for email '{email_id}'."
-            ) from exc
-
-        logger.info(
-            "email_analysis_stage_completed stage=%s attempts=%d",
-            stage,
-            attempt,
+        raise EmailAnalysisError(
+            f"AI agent could not complete {stage} for email '{email_id}'."
         )
-        return fields, attempt
-
-    raise EmailAnalysisError(
-        f"AI agent could not complete {stage} for email '{email_id}'."
-    )
 
 
 @asynccontextmanager
@@ -209,17 +310,28 @@ async def _analyze_email_with_runtime(
     request_start = time.perf_counter()
     from app.workflows.email_analysis import build_email_analysis_workflow
 
-    workflow = build_email_analysis_workflow(runtime)
-    result = await workflow.run(email)
-    outputs = result.get_outputs()
-    if len(outputs) != 1 or not isinstance(outputs[0], EmailAnalysis):
-        raise EmailAnalysisError(
-            "The email analysis workflow did not produce one valid result."
-        )
+    span_attributes: dict[str, Any] = {
+        "app.component": "email_analysis",
+        "app.provider": "nvidia_nim",
+        "app.stages_count": 2,
+    }
+    model_name = getattr(getattr(runtime, "_settings", None), "model", None)
+    if isinstance(model_name, str) and model_name:
+        span_attributes["app.model"] = model_name
 
-    analysis = outputs[0]
-    logger.info(
-        "email_analysis_completed duration_seconds=%.3f stages=2",
-        time.perf_counter() - request_start,
-    )
-    return analysis
+    with start_span("email.analysis", attributes=span_attributes) as analysis_span:
+        workflow = build_email_analysis_workflow(runtime)
+        result = await workflow.run(email)
+        outputs = result.get_outputs()
+        if len(outputs) != 1 or not isinstance(outputs[0], EmailAnalysis):
+            raise EmailAnalysisError(
+                "The email analysis workflow did not produce one valid result."
+            )
+
+        analysis = outputs[0]
+        set_span_attributes(analysis_span, {"app.outcome": "success"})
+        logger.info(
+            "email_analysis_completed duration_seconds=%.3f stages=2",
+            time.perf_counter() - request_start,
+        )
+        return analysis

@@ -261,3 +261,133 @@ class ClerkBackendSettings(BaseSettings):
     )
 
     clerk_secret_key: SecretStr = Field(min_length=1)
+
+
+class LangfuseSettings(BaseSettings):
+    """Optional OpenTelemetry/OTLP configuration for exporting traces to Langfuse."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="LANGFUSE_",
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+        validate_default=True,
+    )
+
+    enabled: bool = False
+    capture_synthetic_content: bool = False
+    capture_content_on_failure: bool = False
+    content_max_chars: int = Field(default=8000, gt=0, le=32000)
+    secret_key: SecretStr | None = None
+    project_id: str | None = Field(
+        default=None,
+        min_length=1,
+        pattern=r"^\S+$",
+    )
+    base_url: AnyHttpUrl = AnyHttpUrl("https://cloud.langfuse.com")
+    service_name: str = Field(
+        default="email-personal-assistant",
+        min_length=1,
+        pattern=r"^\S+$",
+    )
+    environment: str | None = Field(default=None, min_length=1)
+    export_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    flush_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, url: AnyHttpUrl) -> AnyHttpUrl:
+        if (
+            url.query
+            or url.fragment
+            or url.username is not None
+            or url.password is not None
+        ):
+            raise ValueError(
+                "LANGFUSE_BASE_URL must not contain credentials, query, or fragment."
+            )
+        if (
+            url.scheme != "https"
+            and url.host not in {"localhost", "127.0.0.1", "::1"}
+        ):
+            raise ValueError(
+                "LANGFUSE_BASE_URL must use HTTPS except for a local endpoint."
+            )
+        return url
+
+    @field_validator("environment")
+    @classmethod
+    def validate_environment(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("LANGFUSE_ENVIRONMENT must not be empty.")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_enabled_credentials(self) -> "LangfuseSettings":
+        if not self.enabled:
+            if self.capture_synthetic_content:
+                raise ValueError(
+                    "LANGFUSE_CAPTURE_SYNTHETIC_CONTENT requires "
+                    "LANGFUSE_ENABLED=true."
+                )
+            if self.capture_content_on_failure:
+                raise ValueError(
+                    "LANGFUSE_CAPTURE_CONTENT_ON_FAILURE requires "
+                    "LANGFUSE_ENABLED=true."
+                )
+            return self
+        if (
+            self.capture_content_on_failure
+            and (self.environment or "").strip().lower() == "production"
+        ):
+            raise ValueError(
+                "LANGFUSE_CAPTURE_CONTENT_ON_FAILURE may not be enabled in production."
+            )
+        missing = [
+            name
+            for name, value in (
+                (
+                    "LANGFUSE_SECRET_KEY",
+                    (
+                        self.secret_key.get_secret_value()
+                        if self.secret_key is not None
+                        else None
+                    ),
+                ),
+                ("LANGFUSE_PROJECT_ID", self.project_id),
+            )
+            if value is None or not value.strip()
+        ]
+        if missing:
+            raise ValueError(
+                "Langfuse tracing requires " + ", ".join(missing) + " when enabled."
+            )
+        return self
+
+    @property
+    def otlp_traces_endpoint(self) -> str:
+        return f"{str(self.base_url).rstrip('/')}/api/public/otel/v1/traces"
+
+    def authorization_header(self) -> str:
+        if self.secret_key is None:
+            raise RuntimeError(
+                "Langfuse credentials must be configured before exporting traces."
+            )
+        secret_key = self.secret_key.get_secret_value().strip()
+        if not secret_key:
+            raise RuntimeError(
+                "Langfuse credentials must be configured before exporting traces."
+            )
+        return f"Bearer {secret_key}"

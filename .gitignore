@@ -72,3 +72,6 @@ client_secret*.json
 *.p12
 *.pfx
 service-account*.json
+
+agent.md
+plan.md

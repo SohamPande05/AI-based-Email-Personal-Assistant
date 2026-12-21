@@ -4,6 +4,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
+from app.observability import report_trigger_scope
 from app.services.ai_agent import EmailAnalysisRuntime
 from app.workflows.email_report import (
     EmailFailed,
@@ -28,28 +29,29 @@ async def run_local_email_polling_worker(
     while True:
         selected_date = datetime.now(timezone.utc).date()
         try:
-            async for event in stream_report_events(
-                selected_date,
-                analysis_runtime=analysis_runtime,
-                allow_local_gmail_oauth=True,
-            ):
-                if isinstance(event, EmailFailed):
-                    logger.warning(
-                        "Background email analysis failed index=%d total=%d "
-                        "error_type=%s deferred=%s.",
-                        event.index,
-                        event.total,
-                        error_type_summary(event.error),
-                        event.deferred,
-                    )
-                elif isinstance(event, WorkflowCompleted):
-                    logger.info(
-                        "Background email polling completed date=%s "
-                        "successful=%d failed=%d.",
-                        selected_date.isoformat(),
-                        event.successful,
-                        event.failed,
-                    )
+            with report_trigger_scope("worker"):
+                async for event in stream_report_events(
+                    selected_date,
+                    analysis_runtime=analysis_runtime,
+                    allow_local_gmail_oauth=True,
+                ):
+                    if isinstance(event, EmailFailed):
+                        logger.warning(
+                            "Background email analysis failed index=%d total=%d "
+                            "error_type=%s deferred=%s.",
+                            event.index,
+                            event.total,
+                            error_type_summary(event.error),
+                            event.deferred,
+                        )
+                    elif isinstance(event, WorkflowCompleted):
+                        logger.info(
+                            "Background email polling completed date=%s "
+                            "successful=%d failed=%d.",
+                            selected_date.isoformat(),
+                            event.successful,
+                            event.failed,
+                        )
         except Exception as exc:
             logger.error(
                 "Background email polling failed date=%s error_type=%s.",

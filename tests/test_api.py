@@ -27,6 +27,7 @@ from app.services.clerk_gmail import (
     GoogleOAuthCredential,
     GMAIL_READONLY_SCOPE,
 )
+from app.services.gmail_client import GmailClientError
 from app.settings import AuthSettings
 from app.services.sse_protocol import validate_sse_event
 from app.workflows import email_report
@@ -481,8 +482,17 @@ def parse_sse_events(response_text: str) -> list[dict]:
     ]
 
 
+async def _async_value(value):
+    return value
+
+
+async def _record_async_call(calls, kwargs):
+    calls.append(kwargs)
+    return []
+
+
 def test_daily_report_hides_internal_error_details(monkeypatch):
-    def fail_to_load(selected_date=None, **kwargs):
+    async def fail_to_load(selected_date=None, **kwargs):
         raise OSError("sensitive local path")
 
     monkeypatch.setattr(email_report, "load_emails", fail_to_load)
@@ -504,7 +514,7 @@ def test_daily_report_sanitizes_and_logs_unexpected_failure_once(
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: [],
+        lambda selected_date=None, **kwargs: _async_value([]),
     )
 
     def fail_to_generate(analyses):
@@ -528,7 +538,7 @@ def test_daily_report_returns_generated_report(monkeypatch):
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: emails,
+        lambda selected_date=None, **kwargs: _async_value(emails),
     )
 
     async def analyze(email):
@@ -583,7 +593,7 @@ def test_daily_report_returns_empty_report_for_empty_inbox(monkeypatch):
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: [],
+        lambda selected_date=None, **kwargs: _async_value([]),
     )
 
     response = client.get("/daily-report")
@@ -651,6 +661,103 @@ def test_authenticated_clerk_user_can_access_daily_report(monkeypatch):
     assert google_client.credential_users == ["user_test_123"]
 
 
+def test_email_assistant_passes_clerk_credentials_only_to_agent_tool(monkeypatch):
+    account_client = set_clerk_auth_mode(monkeypatch)
+    runtime = object()
+    monkeypatch.setattr(app.state, "email_analysis_runtime", runtime, raising=False)
+    observed = []
+
+    async def answer_question(
+        passed_runtime,
+        question,
+        *,
+        access_token=None,
+        allow_local_oauth=False,
+    ):
+        observed.append(
+            (passed_runtime, question, access_token, allow_local_oauth)
+        )
+        return "I found one matching email."
+
+    monkeypatch.setattr(main_module, "answer_email_question", answer_question)
+
+    response = client.post(
+        "/email-assistant",
+        headers={
+            "Authorization": "Bearer valid-test-token",
+            "Host": "localhost",
+        },
+        json={"question": "Find the project update."},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"answer": "I found one matching email."}
+    assert "sensitive-google-token" not in response.text
+    assert observed == [
+        (
+            runtime,
+            "Find the project update.",
+            account_client.credential.access_token,
+            False,
+        )
+    ]
+    assert account_client.credential_users == ["user_test_123"]
+
+
+def test_email_assistant_rejects_missing_auth_and_invalid_questions(monkeypatch):
+    set_clerk_auth_mode(monkeypatch)
+
+    unauthorized = client.post(
+        "/email-assistant",
+        headers={"Host": "localhost"},
+        json={"question": "Find the project update."},
+    )
+    invalid_token = client.post(
+        "/email-assistant",
+        headers={
+            "Authorization": "Bearer invalid-test-token",
+            "Host": "localhost",
+        },
+        json={"question": "Find the project update."},
+    )
+    invalid_question = client.post(
+        "/email-assistant",
+        headers={
+            "Authorization": "Bearer valid-test-token",
+            "Host": "localhost",
+        },
+        json={"question": "   "},
+    )
+
+    assert unauthorized.status_code == 401
+    assert invalid_token.status_code == 401
+    assert invalid_question.status_code == 422
+
+
+def test_email_assistant_does_not_report_gmail_failure_as_no_matches(
+    monkeypatch,
+    caplog,
+):
+    runtime = object()
+    monkeypatch.setattr(app.state, "email_analysis_runtime", runtime, raising=False)
+
+    async def fail_search(*args, **kwargs):
+        raise GmailClientError("sensitive Gmail response detail")
+
+    monkeypatch.setattr(main_module, "answer_email_question", fail_search)
+
+    response = client.post(
+        "/email-assistant",
+        headers={"Host": "localhost"},
+        json={"question": "Find the project update."},
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Gmail search could not be completed."}
+    assert "sensitive Gmail response detail" not in response.text
+    assert "sensitive Gmail response detail" not in caplog.text
+
+
 def test_report_routes_reject_invalid_clerk_token(monkeypatch):
     set_clerk_auth_mode(monkeypatch)
 
@@ -668,11 +775,12 @@ def test_authenticated_clerk_user_can_access_report_stream(monkeypatch):
     account_client = set_clerk_auth_mode(monkeypatch)
     observed_credentials = []
 
-    def load_emails(
+    async def load_emails(
         *,
         selected_date,
         access_token,
         allow_local_oauth,
+        runtime,
     ):
         observed_credentials.append(
             (selected_date, access_token, allow_local_oauth)
@@ -710,7 +818,7 @@ def test_report_rejects_missing_or_revoked_gmail_grant_without_fallback(
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda **kwargs: load_calls.append(kwargs),
+        lambda **kwargs: _record_async_call(load_calls, kwargs),
     )
 
     response = client.get(
@@ -750,7 +858,9 @@ def test_clerk_users_get_isolated_report_persistence_and_ignore_legacy_default(
     )
     repository.finish_run(legacy_run_id)
 
-    def load_for_user(*, selected_date, access_token, allow_local_oauth):
+    async def load_for_user(
+        *, selected_date, access_token, allow_local_oauth, runtime
+    ):
         body = access_token.get_secret_value()
         return [
             Email(
@@ -832,7 +942,7 @@ def test_daily_report_fails_fast_when_an_email_analysis_fails(monkeypatch, caplo
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: emails,
+        lambda selected_date=None, **kwargs: _async_value(emails),
     )
 
     async def analyze(email):
@@ -857,8 +967,10 @@ def test_daily_report_fails_fast_when_an_email_analysis_fails(monkeypatch, caplo
 def test_daily_report_passes_selected_date_to_loader(monkeypatch):
     selected_dates = []
 
-    def load_for_date(*, selected_date, **kwargs):
-        selected_dates.append((selected_date, kwargs))
+    async def load_for_date(*, selected_date, **kwargs):
+        selected_dates.append(
+            (selected_date, {key: value for key, value in kwargs.items() if key != "runtime"})
+        )
         return []
 
     monkeypatch.setattr(email_report, "load_emails", load_for_date)
@@ -1020,7 +1132,7 @@ def test_daily_report_reuses_saved_analysis_on_next_request(monkeypatch):
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: emails,
+        lambda selected_date=None, **kwargs: _async_value(emails),
     )
     monkeypatch.setattr(email_report, "analyze_email", analyze)
     monkeypatch.setattr(email_report, "create_repository_from_env", lambda: repository)
@@ -1041,7 +1153,7 @@ def test_daily_report_reuses_saved_analysis_on_next_request(monkeypatch):
 
 
 def test_stream_hides_report_setup_error(monkeypatch):
-    def fail_to_load(selected_date=None, **kwargs):
+    async def fail_to_load(selected_date=None, **kwargs):
         raise OSError("sensitive local path")
 
     monkeypatch.setattr(email_report, "load_emails", fail_to_load)
@@ -1073,7 +1185,7 @@ def test_stream_reports_partial_completion(monkeypatch, caplog):
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: emails,
+        lambda selected_date=None, **kwargs: _async_value(emails),
     )
     monkeypatch.setattr(email_report, "analyze_email", analyze)
 
@@ -1123,7 +1235,7 @@ def test_stream_does_not_convert_unexpected_exception_to_partial_result(
     monkeypatch.setattr(
         email_report,
         "load_emails",
-        lambda selected_date=None, **kwargs: emails,
+        lambda selected_date=None, **kwargs: _async_value(emails),
     )
 
     async def analyze(email):
@@ -1154,7 +1266,7 @@ def test_stream_logs_workflow_stage_and_underlying_error_type(
     monkeypatch,
     caplog,
 ):
-    def fail_loading_emails(*, selected_date=None, **kwargs):
+    async def fail_loading_emails(*, selected_date=None, **kwargs):
         raise email_report.EmailLoadError("private Gmail failure details")
 
     monkeypatch.setattr(email_report, "load_emails", fail_loading_emails)
@@ -1175,7 +1287,7 @@ def test_stream_logs_workflow_stage_and_underlying_error_type(
 def test_stream_passes_selected_date_to_loader(monkeypatch):
     selected_dates = []
 
-    def load_for_date(*, selected_date, **kwargs):
+    async def load_for_date(*, selected_date, **kwargs):
         selected_dates.append(
             (selected_date, kwargs.get("access_token"), kwargs.get("allow_local_oauth"))
         )

@@ -5,7 +5,7 @@ from app.services.ai_agent import analyze_email
 
 
 async def main():
-    emails = load_emails()
+    emails = await load_emails()
 
     email = emails[0]
 
