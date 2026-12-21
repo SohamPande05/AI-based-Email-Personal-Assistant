@@ -1,7 +1,11 @@
 const reportDate = document.querySelector("#report-date");
 const mobileMenuButton = document.querySelector("#mobile-menu-button");
 const primaryNavigation = document.querySelector("#primary-navigation");
-const navigationLinks = document.querySelectorAll(".nav-link");
+const landingNavigation = document.querySelector("#landing-navigation");
+const navigationLinks = document.querySelectorAll("#primary-navigation .nav-link");
+const navSignInButton = document.querySelector("#nav-sign-in");
+const googleSignInButton = document.querySelector("#google-sign-in");
+const emailSignUpButton = document.querySelector("#email-sign-up");
 const dailyReportView = document.querySelector("#daily-report");
 const historyView = document.querySelector("#history");
 const refreshButton = document.querySelector("#refresh-button");
@@ -12,9 +16,10 @@ const historyList = document.querySelector("#history-list");
 const historyDetail = document.querySelector("#history-detail");
 const appLoading = document.querySelector("#app-loading");
 const authGate = document.querySelector("#auth-gate");
+const workspaceShell = document.querySelector("#workspace-shell");
+const workspaceSidebarToggle = document.querySelector("#workspace-sidebar-toggle");
 const authError = document.querySelector("#auth-error");
 const authRetry = document.querySelector("#auth-retry");
-const clerkSignIn = document.querySelector("#clerk-sign-in");
 const clerkUserButton = document.querySelector("#clerk-user-button");
 const accountControls = document.querySelector("#account-controls");
 const gmailSettings = document.querySelector("#gmail-settings");
@@ -31,7 +36,6 @@ let historyDetailRequestId = 0;
 let frontendConfig = null;
 let clerkInstance = null;
 let activeClerkUserId = null;
-let signInMounted = false;
 let userButtonMounted = false;
 let authTransitionId = 0;
 
@@ -759,9 +763,15 @@ function setAuthError(message, canRetry) {
 function showWorkspace(isSignedIn) {
   appLoading.hidden = true;
   authGate.hidden = isSignedIn;
+  workspaceShell.hidden = !isSignedIn;
   document.querySelector("#main-content").hidden = !isSignedIn;
   primaryNavigation.hidden = !isSignedIn;
+  landingNavigation.hidden = isSignedIn;
+  mobileMenuButton.hidden = !isSignedIn;
   accountControls.hidden = !isSignedIn || frontendConfig?.auth_mode !== "clerk";
+  document.querySelector(".skip-link").href = isSignedIn
+    ? "#main-content"
+    : "#about";
   if (!isSignedIn) {
     gmailSettings.hidden = true;
   }
@@ -984,25 +994,9 @@ function loadClerkScript(src, publishableKey) {
   return promise;
 }
 
-function mountClerkSignIn() {
-  if (!clerkInstance || signInMounted) {
-    return;
-  }
-  if (userButtonMounted) {
-    clerkInstance.unmountUserButton(clerkUserButton);
-    userButtonMounted = false;
-  }
-  clerkInstance.mountSignIn(clerkSignIn);
-  signInMounted = true;
-}
-
 function mountClerkUserButton() {
   if (!clerkInstance || userButtonMounted) {
     return;
-  }
-  if (signInMounted) {
-    clerkInstance.unmountSignIn(clerkSignIn);
-    signInMounted = false;
   }
   clerkInstance.mountUserButton(clerkUserButton);
   userButtonMounted = true;
@@ -1033,7 +1027,6 @@ async function handleClerkState(state) {
     activeClerkUserId = null;
     window.emailAssistantAuth = null;
     showWorkspace(false);
-    mountClerkSignIn();
     return;
   }
 
@@ -1121,8 +1114,11 @@ async function startClerkAuthentication(config) {
 async function initializeFrontend() {
   appLoading.hidden = false;
   authGate.hidden = true;
+  landingNavigation.hidden = true;
+  workspaceShell.hidden = true;
   document.querySelector("#main-content").hidden = true;
   primaryNavigation.hidden = true;
+  mobileMenuButton.hidden = true;
   accountControls.hidden = true;
   setAuthError("", false);
 
@@ -1153,8 +1149,11 @@ async function initializeFrontend() {
   } catch (error) {
     appLoading.hidden = true;
     authGate.hidden = false;
+    landingNavigation.hidden = false;
+    workspaceShell.hidden = true;
     document.querySelector("#main-content").hidden = true;
     primaryNavigation.hidden = true;
+    mobileMenuButton.hidden = true;
     accountControls.hidden = true;
     setAuthError(describeApiError(error, "authentication setup"), true);
   }
@@ -1605,6 +1604,57 @@ gmailDisconnectButton.addEventListener("click", () => {
 
 authRetry.addEventListener("click", () => {
   void initializeFrontend();
+});
+
+async function openClerkFlow(flow) {
+  setAuthError("", false);
+  if (!clerkInstance || typeof clerkInstance[flow] !== "function") {
+    setAuthError("Sign-in is still loading. Please try again shortly.", true);
+    return;
+  }
+
+  const buttons = [googleSignInButton, emailSignUpButton, navSignInButton];
+  buttons.forEach((button) => {
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+  });
+  try {
+    await clerkInstance[flow]();
+  } catch (error) {
+    console.error("Could not open the Clerk authentication flow.", error);
+    setAuthError("Could not open secure sign-in. Please try again.", true);
+  } finally {
+    buttons.forEach((button) => {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    });
+  }
+}
+
+googleSignInButton.addEventListener("click", () => {
+  void openClerkFlow("openSignIn");
+});
+
+navSignInButton.addEventListener("click", () => {
+  void openClerkFlow("openSignIn");
+});
+
+emailSignUpButton.addEventListener("click", () => {
+  void openClerkFlow("openSignUp");
+});
+
+workspaceSidebarToggle.addEventListener("click", () => {
+  const isExpanded = workspaceSidebarToggle.getAttribute("aria-expanded") === "true";
+  const nextExpanded = !isExpanded;
+  workspaceShell.classList.toggle("is-sidebar-collapsed", !nextExpanded);
+  workspaceSidebarToggle.setAttribute("aria-expanded", String(nextExpanded));
+  workspaceSidebarToggle.setAttribute(
+    "aria-label",
+    nextExpanded ? "Collapse account sidebar" : "Expand account sidebar",
+  );
+  workspaceSidebarToggle.title = nextExpanded
+    ? "Collapse account sidebar"
+    : "Expand account sidebar";
 });
 
 mobileMenuButton.addEventListener("click", () => {

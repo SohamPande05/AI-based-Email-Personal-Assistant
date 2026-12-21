@@ -224,7 +224,17 @@ def test_root():
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
-    assert "<title>Daily briefing" in response.text
+    assert "<title>Email Personal Assistant — Your inbox, understood</title>" in response.text
+    assert "Your inbox," in response.text
+    assert 'id="google-sign-in"' in response.text
+    assert 'id="email-sign-up"' in response.text
+    assert "What it does" in response.text
+    assert "Action required" in response.text
+    assert 'id="landing-navigation"' in response.text
+    assert 'id="workspace-sidebar-toggle"' in response.text
+    assert 'aria-expanded="true"' in response.text
+    assert 'id="workspace-sidebar"' in response.text
+    assert 'id="gmail-settings"' in response.text
 
 
 def test_frontend_assets_are_served_from_static_path():

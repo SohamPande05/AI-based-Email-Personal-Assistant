@@ -3,21 +3,16 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#fafafa">
+    <meta name="theme-color" content="#FAFAF9">
     <meta
       name="description"
       content="A thoughtful daily briefing for the emails that need your attention."
     >
-    <title>Daily briefing · Email Personal Assistant</title>
+    <title>Email Personal Assistant — Your inbox, understood</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="preconnect" href="https://api.fontshare.com">
     <link
-      href="https://api.fontshare.com/v2/css?f[]=general-sans@500,600,700&display=swap"
-      rel="stylesheet"
-    >
-    <link
-      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     >
     <link rel="stylesheet" href="/static/styles.css">
@@ -28,7 +23,7 @@
 
     <header class="topbar">
       <div class="topbar-inner">
-        <a class="brand" href="#daily-report" aria-label="Email Personal Assistant home">
+        <a class="brand" href="/" aria-label="Email Personal Assistant home">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none">
               <path d="M4.5 6.75h15v10.5h-15z" />
@@ -56,6 +51,14 @@
           <a class="nav-link" href="#history">History</a>
         </nav>
 
+        <nav class="landing-navigation" id="landing-navigation" aria-label="Landing page navigation" hidden>
+          <a class="nav-link" href="#about">About</a>
+          <a class="nav-link" href="#features">How it works</a>
+          <button class="button button-dark landing-nav-signin" id="nav-sign-in" type="button">
+            Sign in
+          </button>
+        </nav>
+
         <div class="topbar-meta" id="account-controls" hidden>
           <div class="clerk-user-button" id="clerk-user-button"></div>
         </div>
@@ -64,20 +67,206 @@
 
     <div class="app-loading" id="app-loading" role="status">Preparing your workspace…</div>
 
-    <section class="auth-gate" id="auth-gate" aria-labelledby="auth-title" hidden>
-      <div class="auth-panel">
-        <p class="eyebrow">YOUR WORKDAY, AT A GLANCE</p>
-        <h1 id="auth-title">Make space for the work that matters.</h1>
-        <p class="page-description">
-          Sign in to review your messages, follow-ups, deadlines, and upcoming events in one focused daily report.
-        </p>
-        <div class="auth-error" id="auth-error" role="alert" hidden></div>
-        <div class="clerk-sign-in" id="clerk-sign-in"></div>
-        <button class="button button-secondary auth-retry" id="auth-retry" type="button" hidden>
-          Try again
-        </button>
+    <section class="landing-page" id="auth-gate" aria-label="Email Personal Assistant introduction" hidden>
+      <div class="landing-hero" id="about">
+        <div class="landing-copy">
+          <h1 id="auth-title">Your inbox,<br>understood.</h1>
+          <p class="landing-description">
+            Get a daily briefing of important emails, action items and upcoming events — all in one place.
+          </p>
+          <div class="landing-auth">
+            <button class="button button-dark google-signin-button" id="google-sign-in" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="#4285F4" d="M21.6 12.23c0-.72-.06-1.42-.18-2.09H12v3.96h5.38a4.6 4.6 0 0 1-2 3.02v2.47h3.24c1.9-1.75 2.98-4.33 2.98-7.36Z"/>
+                <path fill="#34A853" d="M12 22c2.7 0 4.97-.9 6.62-2.41l-3.24-2.47c-.9.6-2.04.96-3.38.96-2.6 0-4.8-1.76-5.59-4.13H3.06v2.55A10 10 0 0 0 12 22Z"/>
+                <path fill="#FBBC05" d="M6.41 13.95a6 6 0 0 1 0-3.9V7.5H3.06a10 10 0 0 0 0 9l3.35-2.55Z"/>
+                <path fill="#EA4335" d="M12 5.92c1.47 0 2.8.5 3.84 1.52l2.88-2.88A9.6 9.6 0 0 0 12 2a10 10 0 0 0-8.94 5.5l3.35 2.55C7.2 7.68 9.4 5.92 12 5.92Z"/>
+              </svg>
+              Continue with Google
+            </button>
+            <div class="auth-divider"><span>or</span></div>
+            <button class="email-signup-link" id="email-sign-up" type="button">
+              Sign up with email <span aria-hidden="true">→</span>
+            </button>
+            <div class="auth-error" id="auth-error" role="alert" hidden></div>
+            <button class="button button-secondary auth-retry" id="auth-retry" type="button" hidden>
+              Try again
+            </button>
+            <p class="auth-security-note">Secure sign-in powered by Clerk</p>
+          </div>
+        </div>
+
+        <section class="dashboard-preview" aria-label="Preview of the daily email briefing">
+          <div class="preview-window-bar" aria-hidden="true">
+            <span></span><span></span><span></span>
+            <span class="preview-window-label">DAILY BRIEFING PREVIEW</span>
+          </div>
+          <div class="preview-app">
+            <aside class="preview-sidebar" aria-label="Preview navigation">
+              <div class="preview-mark" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none"><path d="M4.5 6.75h15v10.5h-15z"/><path d="m5 7.25 7 5.5 7-5.5"/></svg>
+              </div>
+              <div class="preview-nav-item is-current">
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m4 10 8-6 8 6v9H4z"/><path d="M9 19v-6h6v6"/></svg>
+                <span>Home</span>
+              </div>
+              <div class="preview-nav-item">
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg>
+                <span>History</span>
+              </div>
+              <div class="preview-nav-item">
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1a1.8 1.8 0 1 1-2.5 2.5l-.1-.1a1.8 1.8 0 0 0-3 .9v.2a1.8 1.8 0 1 1-3.6 0v-.2a1.8 1.8 0 0 0-3-.9l-.1.1a1.8 1.8 0 1 1-2.5-2.5l.1-.1a1.8 1.8 0 0 0-.9-3h-.2a1.8 1.8 0 1 1 0-3.6h.2a1.8 1.8 0 0 0 .9-3l-.1-.1a1.8 1.8 0 1 1 2.5-2.5l.1.1a1.8 1.8 0 0 0 3-.9v-.2a1.8 1.8 0 1 1 3.6 0v.2a1.8 1.8 0 0 0 3 .9l.1-.1a1.8 1.8 0 1 1 2.5 2.5l-.1.1a1.8 1.8 0 0 0 .9 3h.2a1.8 1.8 0 1 1 0 3.6h-.2a1.8 1.8 0 0 0-.9 3Z"/></svg>
+                <span>Settings</span>
+              </div>
+            </aside>
+            <div class="preview-main">
+              <div class="preview-greeting">
+                <div>
+                  <p class="preview-kicker">YOUR DAILY OVERVIEW</p>
+                  <h2>Good morning!</h2>
+                  <p>Here’s your email briefing for today.</p>
+                </div>
+                <span class="preview-sample-label">Sample</span>
+              </div>
+              <div class="preview-metrics" aria-label="Sample email metrics">
+                <div class="preview-metric">
+                  <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 5.5h16v13H4z"/><path d="m4.5 6 7.5 6 7.5-6"/></svg>
+                  <div><strong>12</strong><span>Total emails</span></div>
+                </div>
+                <div class="preview-metric">
+                  <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/></svg>
+                  <div><strong>3</strong><span>Action required</span></div>
+                </div>
+                <div class="preview-metric">
+                  <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="5.5" width="16" height="15" rx="1"/><path d="M8 3.5v4M16 3.5v4M4 10h16"/></svg>
+                  <div><strong>1</strong><span>Upcoming event</span></div>
+                </div>
+              </div>
+              <div class="preview-highlights-heading">
+                <h3>Top highlights</h3>
+                <span>Today</span>
+              </div>
+              <article class="preview-email">
+                <span class="preview-email-dot"></span>
+                <div>
+                  <h4>Project update — Kalesetu</h4>
+                  <p>New feedback from the review team.</p>
+                </div>
+                <time>9:24 AM</time>
+              </article>
+              <article class="preview-email">
+                <span class="preview-email-dot is-amber"></span>
+                <div>
+                  <h4>Team sync reminder</h4>
+                  <p>Today at 4 PM · Prepare project notes.</p>
+                </div>
+                <time>8:50 AM</time>
+              </article>
+            </div>
+          </div>
+        </section>
       </div>
+
+      <section class="landing-features" id="features" aria-labelledby="features-title">
+        <div class="features-intro">
+          <p class="eyebrow">LESS SCANNING, MORE DOING</p>
+          <h2 id="features-title">What it does</h2>
+        </div>
+        <div class="feature-list">
+          <article class="landing-feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none"><path d="M4 5.5h16v13H4z"/><path d="m4.5 6 7.5 6 7.5-6"/></svg>
+            </span>
+            <div><h3>Understand your inbox</h3><p>Get a clear summary of your important emails.</p></div>
+          </article>
+          <article class="landing-feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/></svg>
+            </span>
+            <div><h3>Identify what needs attention</h3><p>Find requests, deadlines and follow-ups.</p></div>
+          </article>
+          <article class="landing-feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none"><rect x="4" y="5.5" width="16" height="15" rx="1"/><path d="M8 3.5v4M16 3.5v4M4 10h16M8 13.5h2M14 13.5h2"/></svg>
+            </span>
+            <div><h3>Keep track of your day</h3><p>Don’t miss important events or action items.</p></div>
+          </article>
+        </div>
+      </section>
     </section>
+
+    <div class="workspace-shell" id="workspace-shell" hidden>
+      <div class="workspace-sidebar-region" id="workspace-sidebar-region">
+        <button
+          class="workspace-sidebar-toggle"
+          id="workspace-sidebar-toggle"
+          type="button"
+          aria-label="Collapse account sidebar"
+          aria-expanded="true"
+          aria-controls="workspace-sidebar"
+          title="Collapse account sidebar"
+        >
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="m14 5-7 7 7 7" />
+          </svg>
+        </button>
+        <aside
+          class="workspace-sidebar"
+          id="workspace-sidebar"
+          aria-label="Connected account and workspace information"
+        >
+          <section
+            class="content-card gmail-settings"
+            id="gmail-settings"
+            aria-labelledby="gmail-settings-title"
+            hidden
+          >
+            <div class="card-heading">
+              <div>
+                <p class="card-overline">CONNECTED ACCOUNT</p>
+                <h2 id="gmail-settings-title">Gmail</h2>
+              </div>
+              <span class="gmail-status-chip" id="gmail-status-chip">Checking connection…</span>
+            </div>
+            <div class="gmail-settings-body">
+              <p class="gmail-status-message" id="gmail-status-message">
+                Checking your Google connection.
+              </p>
+              <div class="gmail-actions">
+                <a class="button button-primary" id="gmail-connect-link" href="#" hidden>
+                  Connect Google
+                </a>
+                <button
+                  class="button button-destructive"
+                  id="gmail-disconnect-button"
+                  type="button"
+                  hidden
+                >
+                  Disconnect Gmail
+                </button>
+                <button
+                  class="button button-ghost"
+                  id="gmail-refresh-status-button"
+                  type="button"
+                >
+                  Refresh status
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section class="content-card workspace-help" aria-labelledby="workspace-help-title">
+            <p class="card-overline">YOUR WORKSPACE</p>
+            <h2 id="workspace-help-title">A little more focus, every day.</h2>
+            <p>Connect Gmail with read access to create a private daily overview of your inbox.</p>
+            <ul>
+              <li>Priority messages</li>
+              <li>Action items and deadlines</li>
+              <li>Upcoming events and saved reports</li>
+            </ul>
+          </section>
+        </aside>
+      </div>
 
     <main class="page-container" id="main-content" hidden>
       <section class="page-view" id="daily-report" aria-labelledby="page-title">
@@ -106,46 +295,6 @@
             </button>
           </div>
         </div>
-
-        <section
-          class="content-card gmail-settings"
-          id="gmail-settings"
-          aria-labelledby="gmail-settings-title"
-          hidden
-        >
-          <div class="card-heading">
-            <div>
-              <p class="card-overline">CONNECTED ACCOUNT</p>
-              <h2 id="gmail-settings-title">Gmail</h2>
-            </div>
-            <span class="gmail-status-chip" id="gmail-status-chip">Checking connection…</span>
-          </div>
-          <div class="gmail-settings-body">
-            <p class="gmail-status-message" id="gmail-status-message">
-              Checking your Google connection.
-            </p>
-            <div class="gmail-actions">
-              <a class="button button-primary" id="gmail-connect-link" href="#" hidden>
-                Connect Google
-              </a>
-              <button
-                class="button button-destructive"
-                id="gmail-disconnect-button"
-                type="button"
-                hidden
-              >
-                Disconnect Gmail
-              </button>
-              <button
-                class="button button-ghost"
-                id="gmail-refresh-status-button"
-                type="button"
-              >
-                Refresh status
-              </button>
-            </div>
-          </div>
-        </section>
 
         <div class="report-notice" id="report-notice" role="status" aria-live="polite" hidden></div>
         <section
@@ -371,5 +520,6 @@
         </footer>
       </section>
     </main>
+    </div>
   </body>
 </html>

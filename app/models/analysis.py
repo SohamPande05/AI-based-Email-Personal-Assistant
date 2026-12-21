@@ -58,6 +58,19 @@ class AnalysisActionItem(BaseModel):
     )
 
 
+class EmailTriageFields(BaseModel):
+    summary: str = Field(description="Short summary of the email")
+    category: Literal["work", "personal", "finance", "education", "other"]
+    is_important: bool
+    priority: Literal["low", "medium", "high"]
+
+
+class EmailDetailsFields(BaseModel):
+    action_items: list[AnalysisActionItem] = Field(default_factory=list)
+    deadlines: list[str] = Field(default_factory=list)
+    events: list[str] = Field(default_factory=list)
+
+
 class _EmailAnalysisBase(BaseModel):
     summary: str = Field(
         description="Short summary of the email"
